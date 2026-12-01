@@ -28,6 +28,16 @@ export function isQuietDone(lastChangeAtMs: number, nowMs: number, quietMs: numb
 }
 
 /**
+ * Gap required before the next stuck-pane screenshot, given how many were
+ * already sent in the current quiet stretch: base, 2×base, 4×base … capped at
+ * `maxMs`. A long-running silent task is reported less and less often.
+ */
+export function stuckPaneCooldownMs(sentCount: number, baseMs: number, maxMs: number): number {
+  if (sentCount <= 0) return 0
+  return Math.min(maxMs, baseMs * 2 ** Math.min(sentCount - 1, 30))
+}
+
+/**
  * Resolve with the chosen option's number, `DIALOG_ESCAPE_CHOICE` for a
  * caller-side "just press Escape" button, or `DIALOG_TIMED_OUT_CHOICE` if
  * nobody answered. Any other value is an explicit cancellation (e.g. the
@@ -95,8 +105,10 @@ export interface TmuxManagerOptions {
   dialogCheckMs?: number
   /** How long with no transcript growth before treating the pane as stuck (onStuckPane). */
   stuckPaneCheckMs?: number
-  /** Minimum gap between successive onStuckPane calls within one reply wait. */
+  /** Gap after the first onStuckPane call; doubles after each further call until the pane changes again. */
   stuckPaneCooldownMs?: number
+  /** Upper bound for the doubling stuck-pane gap. */
+  stuckPaneMaxCooldownMs?: number
   /** Durable workdir -> session id storage, so a router restart can reattach (and resumable CLIs can resume). */
   persistence?: {
     get(workdir: string): string | undefined
@@ -158,6 +170,7 @@ export class TmuxCliManager {
   private readonly dialogCheckMs: number
   private readonly stuckPaneCheckMs: number
   private readonly stuckPaneCooldownMs: number
+  private readonly stuckPaneMaxCooldownMs: number
   private readonly persistence: TmuxManagerOptions['persistence']
   /** Workdirs with a confirmed live tmux session, to skip a has-session round-trip per message. */
   private knownAlive = new Set<string>()
@@ -189,6 +202,7 @@ export class TmuxCliManager {
     this.dialogCheckMs = opts.dialogCheckMs ?? 1_500
     this.stuckPaneCheckMs = opts.stuckPaneCheckMs ?? 90_000
     this.stuckPaneCooldownMs = opts.stuckPaneCooldownMs ?? 5 * 60_000
+    this.stuckPaneMaxCooldownMs = opts.stuckPaneMaxCooldownMs ?? 60 * 60_000
     this.persistence = opts.persistence
   }
 
@@ -484,6 +498,8 @@ export class TmuxCliManager {
     let lastChangeMs = Date.now()
     let lastDialogCheckMs = Date.now()
     let lastStuckNotifyMs = 0
+    /** Stuck-pane screenshots sent since the transcript last changed (drives the backoff). */
+    let stuckNotifyCount = 0
     let lastSize = startOffset
     let transcriptPath = transcriptBefore
     let waitCappedSinceStop = false
@@ -726,12 +742,14 @@ export class TmuxCliManager {
           // fresh window to run.
           deadline = Date.now() + this.replyTimeoutMs
           lastChangeMs = Date.now()
-        } else if (
-          onStuckPane &&
-          isQuietDone(lastChangeMs, Date.now(), this.stuckPaneCheckMs) &&
-          isQuietDone(lastStuckNotifyMs, Date.now(), this.stuckPaneCooldownMs)
-        ) {
+        } else if (onStuckPane && isQuietDone(lastChangeMs, Date.now(), this.stuckPaneCheckMs)) {
+          // Activity since the last screenshot starts a fresh quiet stretch: reset the backoff.
+          if (lastChangeMs > lastStuckNotifyMs) stuckNotifyCount = 0
+          const cooldown = stuckPaneCooldownMs(stuckNotifyCount, this.stuckPaneCooldownMs, this.stuckPaneMaxCooldownMs)
+          if (!isQuietDone(lastStuckNotifyMs, Date.now(), cooldown)) continue
           lastStuckNotifyMs = Date.now()
+          stuckNotifyCount += 1
+          this.dbg(`${this.tag()}: ${workdir} stuck-pane screenshot #${stuckNotifyCount}, next one no sooner than ${stuckPaneCooldownMs(stuckNotifyCount, this.stuckPaneCooldownMs, this.stuckPaneMaxCooldownMs) / 60_000} min`)
           try { await onStuckPane(rawPane) } catch (e) { this.dbg(`${this.tag()}: onStuckPane failed for ${workdir}: ${e}`) }
         }
       }
