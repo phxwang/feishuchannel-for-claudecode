@@ -821,7 +821,8 @@ let transcriptOffset = 0
 let transcriptBuf = ''
 
 function projectDirForCwd(cwd: string): string {
-  return join(homedir(), '.claude', 'projects', cwd.replace(/\//g, '-'))
+  // Same escaping as Claude Code: every non-alphanumeric char → '-' (#572).
+  return join(homedir(), '.claude', 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'))
 }
 
 function findLatestTranscript(projectDir: string): string | null {

@@ -85,6 +85,16 @@ describe('escapeWorkdirForTranscriptDir', () => {
     expect(escapeWorkdirForTranscriptDir('/Users/openclaw/Projects/feishuchannel'))
       .toBe('-Users-openclaw-Projects-feishuchannel')
   })
+
+  test('replaces underscores like Claude Code does (#572: g7me_lis -> g7me-lis)', () => {
+    expect(escapeWorkdirForTranscriptDir('/private/tmp/writer3/pr/g7me_lis/worktree'))
+      .toBe('-private-tmp-writer3-pr-g7me-lis-worktree')
+  })
+
+  test('replaces every non-alphanumeric character (dots, spaces, unicode)', () => {
+    expect(escapeWorkdirForTranscriptDir('/Users/a.b/my repo/项目-x'))
+      .toBe('-Users-a-b-my-repo----x')
+  })
 })
 
 describe('parseAssistantTextLines', () => {

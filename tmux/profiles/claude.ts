@@ -24,9 +24,30 @@ export function sessionNameFor(workdir: string): string {
   return `feishu-claude-${hash}`
 }
 
-/** Mirrors how Claude Code CLI names its per-project transcript directory under ~/.claude/projects. */
+/**
+ * Mirrors how Claude Code CLI names its per-project transcript directory under
+ * ~/.claude/projects: every non-alphanumeric character becomes '-' (not just
+ * '/'). Escaping only slashes made `g7me_lis` worktrees look in a dir that
+ * never exists, so stop markers were missed and PR leases never released (#572).
+ */
 export function escapeWorkdirForTranscriptDir(workdir: string): string {
-  return workdir.replace(/\//g, '-')
+  return workdir.replace(/[^a-zA-Z0-9]/g, '-')
+}
+
+/** Claude Code truncates long escaped names and appends a hash suffix. */
+const CLAUDE_MAX_PROJECT_DIR_NAME = 200
+
+function transcriptDirFor(workdir: string): string {
+  const escaped = escapeWorkdirForTranscriptDir(workdir)
+  const exact = join(CLAUDE_PROJECTS_DIR, escaped)
+  if (escaped.length <= CLAUDE_MAX_PROJECT_DIR_NAME || existsSync(exact)) return exact
+  const prefix = escaped.slice(0, CLAUDE_MAX_PROJECT_DIR_NAME)
+  try {
+    const match = readdirSync(CLAUDE_PROJECTS_DIR).find((name) => name.startsWith(prefix))
+    return match ? join(CLAUDE_PROJECTS_DIR, match) : exact
+  } catch {
+    return exact
+  }
 }
 
 export interface TranscriptLine {
@@ -188,7 +209,7 @@ export function buildSettingsOverride(sessionId: string): string {
 }
 
 function transcriptPathForSession(workdir: string, sessionId: string): string {
-  return join(CLAUDE_PROJECTS_DIR, escapeWorkdirForTranscriptDir(workdir), `${sessionId}.jsonl`)
+  return join(transcriptDirFor(workdir), `${sessionId}.jsonl`)
 }
 
 /**
@@ -198,7 +219,7 @@ function transcriptPathForSession(workdir: string, sessionId: string): string {
  * unrelated session's transcript if another `claude` targets the same dir.
  */
 function findLatestTranscript(workdir: string, sinceMs?: number): string | null {
-  const dir = join(CLAUDE_PROJECTS_DIR, escapeWorkdirForTranscriptDir(workdir))
+  const dir = transcriptDirFor(workdir)
   if (!existsSync(dir)) return null
   let best: { path: string; mtimeMs: number } | null = null
   for (const name of readdirSync(dir)) {
