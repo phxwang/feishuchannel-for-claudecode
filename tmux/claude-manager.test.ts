@@ -111,6 +111,14 @@ describe('TmuxCliManager + Claude profile (fake claude in real tmux)', () => {
     expect(ends).toEqual([{ reason: 'stop', goal: 'cleared' }])
   }, 40_000)
 
+  test('a message longer than tmux\'s command-length limit is still delivered intact', async () => {
+    // tmux rejects a set-buffer argument past ~16 KB with "command too long";
+    // long task bodies must reach the pane via stdin instead.
+    const { m, workdir } = setup()
+    const long = `body ${'x'.repeat(40_000)} end`
+    expect(await m.sendAndAwaitReply(workdir, long)).toBe(`ECHO: ${long}`)
+  }, 30_000)
+
   test('an ordinary message reports no goal', async () => {
     const { m, workdir } = setup()
     const ends: { reason: string; goal?: string }[] = []

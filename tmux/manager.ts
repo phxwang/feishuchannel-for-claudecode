@@ -354,9 +354,12 @@ export class TmuxCliManager {
     // A private named buffer, deleted on paste (-d): the default buffer is
     // shared by every session on the tmux server, so two workdirs sending at
     // once could otherwise paste each other's text.
+    // The text goes in via stdin (`load-buffer -`), not as a `set-buffer`
+    // argument: tmux rejects commands past ~16 KB ("command too long"), which
+    // long task bodies easily exceed.
     const buffer = `feishu-${randomUUID()}`
-    const set = await runTmux(['set-buffer', '-b', buffer, '--', text])
-    if (!set.ok) throw new Error(`tmux set-buffer failed: ${set.stderr || set.stdout}`)
+    const load = await runTmux(['load-buffer', '-b', buffer, '-'], { stdin: text })
+    if (!load.ok) throw new Error(`tmux load-buffer failed: ${load.stderr || load.stdout}`)
     const paste = await runTmux(['paste-buffer', '-b', buffer, '-d', '-t', name, '-p'])
     if (!paste.ok) throw new Error(`tmux paste-buffer failed: ${paste.stderr || paste.stdout}`)
     const enter = await runTmux(['send-keys', '-t', name, 'Enter'])
