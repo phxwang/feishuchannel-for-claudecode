@@ -187,6 +187,7 @@ Creates a `PREPARED` task with a frozen assignment and policy. **Nothing runs, a
 | `assignment.inputKind` | `text` \| `native_goal` | §5.3 |
 | `assignment.prompt` | string | 1 B – 256 KiB. A text prompt that starts with `/goal` is refused (use `native_goal`) |
 | `assignment.contractSha256` | sha256 | Digest of *your* acceptance contract. Opaque to the router and echoed for audit |
+| `assignment.outputSchema` | object, optional | JSON Schema (`"type": "object"`, ≤64 KiB) for the final message. Only accepted when every candidate's `toolProfile.outputSchema` is true (today `codex/exec`); otherwise `UNSUPPORTED_CAPABILITY`. Part of the frozen task content |
 | `assignment.metadata` | map, optional | ≤ 8 keys, values ≤ 128 bytes |
 | `policy` | object | Below |
 
@@ -308,6 +309,8 @@ Each turn has:
 - `protocol {backendFinished, activeToolCount, stopReason}`;
 - `process {exitCode, signal, controlledShutdown}`;
 - `evidence {backendSessionId, backendTurnId, transcriptPath}`.
+
+Each `executionAttempts[]` entry also has `effectiveModel` (the model the backend observed, currently only `codex/exec`; `null` = not reported, never the requested value echoed back) and `webSearchCount` (`null` when the backend does not count searches). The `turn.ended` event carries the same two fields for backends that report them.
 
 `final` becomes `true` once the task is `CLOSED`.
 

@@ -1,0 +1,125 @@
+/**
+ * `codex exec --json` event stream → BackendEvents, plus the rollout reader
+ * that reports which model actually ran (the JSONL stream never names it;
+ * the rollout's `turn_context.model` does).
+ */
+import { readdirSync, readFileSync, statSync } from 'fs'
+import { join } from 'path'
+import type { BackendEvent } from './backend'
+
+export type ExecTerminal = { kind: 'completed' } | { kind: 'failed'; detail: string }
+
+type ToolStatus = 'started' | 'completed' | 'failed'
+interface ExecItem { id?: unknown; type?: unknown; text?: unknown; status?: unknown; exit_code?: unknown; server?: unknown; tool?: unknown }
+
+/** Item types that are output or thinking, not tool calls. */
+const NON_TOOL_ITEMS = new Set(['agent_message', 'reasoning', 'todo_list', 'error'])
+const THREAD_ID = /^[A-Za-z0-9-]{1,128}$/
+
+export class CodexExecEventMapper {
+  threadId: string | null = null
+  finalText: string | null = null
+  webSearchCount = 0
+  terminal: ExecTerminal | null = null
+  /** Last `error` event; explains a process that exits without a turn end. */
+  lastError: string | null = null
+  private readonly tools = new Map<string, ToolStatus>()
+
+  get activeToolCount(): number {
+    return [...this.tools.values()].filter(s => s === 'started').length
+  }
+
+  map(raw: string): BackendEvent[] {
+    const text = raw.trim()
+    if (!text) return []
+    let ev: { type?: unknown; thread_id?: unknown; item?: ExecItem; error?: { message?: unknown }; message?: unknown }
+    try { ev = JSON.parse(text) } catch { return [{ type: 'diagnostic', detail: 'unparseable codex event line' }] }
+    switch (ev.type) {
+      case 'thread.started':
+        if (typeof ev.thread_id === 'string') this.threadId = ev.thread_id
+        return []
+      case 'item.started': return this.item(ev.item, 'started')
+      case 'item.updated': return []
+      case 'item.completed': return this.item(ev.item, 'completed')
+      case 'turn.completed':
+        this.terminal ??= { kind: 'completed' }
+        return []
+      case 'turn.failed':
+        this.terminal ??= { kind: 'failed', detail: messageOf(ev.error?.message, 'codex turn failed') }
+        return []
+      case 'error':
+        // Not terminal: codex also reports recoverable stream errors ("Reconnecting… n/5") this way.
+        this.lastError = messageOf(ev.message, 'codex error')
+        return [{ type: 'diagnostic', detail: this.lastError }]
+      default: return []
+    }
+  }
+
+  private item(item: ExecItem | undefined, phase: 'started' | 'completed'): BackendEvent[] {
+    if (!item || typeof item.id !== 'string' || typeof item.type !== 'string') return []
+    if (item.type === 'agent_message') {
+      if (phase !== 'completed' || typeof item.text !== 'string') return []
+      this.finalText = item.text
+      return [{ type: 'text', streamId: item.id, text: item.text, mode: 'snapshot' }]
+    }
+    if (item.type === 'reasoning') return phase === 'started' ? [{ type: 'activity', label: 'reasoning' }] : []
+    if (NON_TOOL_ITEMS.has(item.type)) return []
+    const status: ToolStatus = phase === 'started' ? 'started' : (itemFailed(item) ? 'failed' : 'completed')
+    if (this.tools.get(item.id) === status) return []
+    this.tools.set(item.id, status)
+    if (item.type === 'web_search' && status === 'completed') this.webSearchCount++
+    return [{ type: 'tool', toolCallId: item.id, name: toolName(item), status }]
+  }
+}
+
+function itemFailed(item: ExecItem): boolean {
+  if (item.status === 'failed' || item.status === 'declined') return true
+  return typeof item.exit_code === 'number' && item.exit_code !== 0
+}
+
+function toolName(item: ExecItem): string {
+  if (item.type === 'mcp_tool_call' && typeof item.server === 'string' && typeof item.tool === 'string') return `${item.server}.${item.tool}`
+  return String(item.type)
+}
+
+function messageOf(v: unknown, fallback: string): string {
+  return typeof v === 'string' && v ? v.slice(0, 1024) : fallback
+}
+
+/** The rollout file codex wrote for `threadId` under `$CODEX_HOME/sessions`, or null. */
+export function findRollout(codexHome: string, threadId: string): string | null {
+  if (!THREAD_ID.test(threadId)) return null
+  const suffix = `-${threadId}.jsonl`
+  const walk = (dir: string, depth: number): string | null => {
+    let names: string[]
+    try { names = readdirSync(dir) } catch { return null }
+    for (const name of names.sort().reverse()) {
+      const p = join(dir, name)
+      if (name.startsWith('rollout-') && name.endsWith(suffix)) return p
+      if (depth < 4 && isDir(p)) {
+        const hit = walk(p, depth + 1)
+        if (hit) return hit
+      }
+    }
+    return null
+  }
+  return walk(join(codexHome, 'sessions'), 0)
+}
+
+function isDir(p: string): boolean {
+  try { return statSync(p).isDirectory() } catch { return false }
+}
+
+/** The model recorded in the rollout's first `turn_context`, or null when not reported. */
+export function readEffectiveModel(rolloutPath: string): string | null {
+  let body: string
+  try { body = readFileSync(rolloutPath, 'utf8') } catch { return null }
+  for (const raw of body.split('\n')) {
+    if (!raw.includes('"turn_context"')) continue
+    try {
+      const rec = JSON.parse(raw) as { type?: unknown; payload?: { model?: unknown } }
+      if (rec.type === 'turn_context' && typeof rec.payload?.model === 'string' && rec.payload.model) return rec.payload.model
+    } catch { /* skip malformed line */ }
+  }
+  return null
+}

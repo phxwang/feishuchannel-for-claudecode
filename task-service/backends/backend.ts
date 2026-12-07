@@ -33,6 +33,27 @@ export interface BackendCapabilities {
   features: BackendFeatures
   permissionModes: PermissionMode[]
   fallback: FallbackFeatures
+  /** What the agent can reach during a task. Omitted by backends that inherit the host user's CLI tools. */
+  toolProfile?: ToolProfile
+}
+
+export interface ToolProfile {
+  /** Live web search is enabled by the router for every task. */
+  webSearch: boolean
+  /** Sandbox the router forces for model-generated commands. */
+  sandbox: 'read-only' | 'workspace-write'
+  /** False when user-level MCP servers/plugins are not loaded. */
+  hostUserTools: boolean
+  /** Accepts `assignment.outputSchema`. */
+  outputSchema: boolean
+  /** Reports the observed model (`effectiveModel`) on each execution attempt. */
+  reportsEffectiveModel: boolean
+}
+
+/** Facts the backend observed about one turn (null = not reported). */
+export interface TurnObservations {
+  effectiveModel: string | null
+  webSearchCount: number | null
 }
 
 /** Everything a backend needs to know about one execution attempt. */
@@ -46,6 +67,8 @@ export interface AttemptContext {
   permissionMode: PermissionMode
   /** Private 0700 directory for this attempt (run files, signal dirs). */
   runDir: string
+  /** JSON Schema for the final message (`assignment.outputSchema`), or null. */
+  outputSchema: Record<string, unknown> | null
 }
 
 /** Persisted identity of the backend-side owner; enough to reattach after a router restart. */
@@ -99,6 +122,7 @@ export type BackendEvent =
     failureCode?: NotSentCode | 'execution_failed' | 'quota_exhausted' | 'context_exhausted' | 'idle_timeout'
     /** Backend's evidence about side effects of the turn; default 'unknown'. */
     effects?: 'none' | 'partial' | 'unknown'
+    observations?: TurnObservations
   }
   /** Observation lost and the owner's state cannot be proven; the task becomes UNKNOWN. */
   | { type: 'lost'; detail: string }

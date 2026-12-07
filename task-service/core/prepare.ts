@@ -41,6 +41,17 @@ function validateGoalInput(args: PrepareArgs): void {
   }
 }
 
+/** An output schema is only honored by backends that declare it; never silently ignore it. */
+function validateOutputSchema(args: PrepareArgs, caps: (BackendCapabilities | undefined)[]): void {
+  if (!args.assignment.outputSchema) return
+  caps.forEach((c, i) => {
+    if (!c?.toolProfile?.outputSchema) {
+      const cand = args.policy.fallback.candidates[i]
+      throw new DomainError('UNSUPPORTED_CAPABILITY', `Backend ${cand.kind}/${cand.mode} does not accept assignment.outputSchema.`, { candidateIndex: i, kind: cand.kind, mode: cand.mode })
+    }
+  })
+}
+
 export function prepareTask(deps: PrepareDeps, args: PrepareArgs, caps: (BackendCapabilities | undefined)[]): Record<string, unknown> {
   const { store, clock, registry } = deps
   validateGoalInput(args)
@@ -55,6 +66,7 @@ export function prepareTask(deps: PrepareDeps, args: PrepareArgs, caps: (Backend
     throw new DomainError('INVALID_REQUEST', 'Unsupported permissionMode.')
   }
   validateTaskPolicy(args.policy, args.backend, args.assignment.inputKind, caps)
+  validateOutputSchema(args, caps)
 
   const promptSha256 = sha256Hex(Buffer.from(args.assignment.prompt, 'utf8'))
   const planSha = fallbackPlanSha256(args.policy.fallback)
@@ -63,6 +75,7 @@ export function prepareTask(deps: PrepareDeps, args: PrepareArgs, caps: (Backend
     promptSha256,
     contractSha256: args.assignment.contractSha256,
     metadata: args.assignment.metadata ?? {},
+    ...(args.assignment.outputSchema ? { outputSchema: args.assignment.outputSchema } : {}),
   }
   const correlation = args.correlation ?? {}
   // Semantic frozen content (excludes tracing/idempotency) — identical prepare replays the same task.

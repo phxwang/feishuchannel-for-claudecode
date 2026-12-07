@@ -96,6 +96,7 @@ function backend(fetchImpl?: typeof fetch, opts = {}) {
 }
 function ctx(overrides: Partial<AttemptContext> = {}): AttemptContext {
   return {
+    outputSchema: null,
     taskId: 'task_1', executionAttemptId: 'att_1', executionId: 'exe_1', turnId: 'turn_1',
     candidate: { kind: 'opencode', mode: 'http_sse', model: 'anthropic/claude-x', variant: null },
     workdir: { canonicalPath: '/my/proj', dev: 1, ino: 1 }, permissionMode: 'broker', runDir: '/tmp/unused', ...overrides,

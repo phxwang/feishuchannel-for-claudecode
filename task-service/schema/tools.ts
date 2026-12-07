@@ -20,6 +20,7 @@ export const LIMITS = {
   preparedTtlSeconds: 600,
   transitionRequestMaxSeconds: 300,
   goalCapsuleMaxBytes: 900,
+  outputSchemaBytes: 65536,
 } as const
 
 const tracing = { requestId: requestId.optional() }
@@ -41,11 +42,17 @@ const prompt = z.string().refine(s => utf8Bytes(s) >= 1 && utf8Bytes(s) <= LIMIT
   message: `prompt must be 1-${LIMITS.promptBytes} UTF-8 bytes`,
 })
 
+/** JSON Schema object for the final message; passed to backends that accept one (codex/exec `--output-schema`). */
+const outputSchema = z.record(z.string(), z.unknown())
+  .refine(o => utf8Bytes(JSON.stringify(o)) <= LIMITS.outputSchemaBytes, { message: `outputSchema must be at most ${LIMITS.outputSchemaBytes} bytes of JSON` })
+  .refine(o => o.type === 'object', { message: 'outputSchema must describe an object ("type": "object")' })
+
 export const assignmentSchema = z.object({
   inputKind: z.enum(['text', 'native_goal']),
   prompt,
   contractSha256: sha256,
   metadata: tagMap(128).optional(),
+  outputSchema: outputSchema.optional(),
 }).strict()
 
 export const healthArgs = z.object({ ...tracing }).strict()
