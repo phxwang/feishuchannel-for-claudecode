@@ -164,6 +164,7 @@ const tmuxAgy = new TmuxCliManager(createAgyProfile({ bin: infraConfig?.agents.a
  * `codex:`) so a restart resumes the exact Codex thread. Used by the task MCP.
  */
 const CODEX_SESSION_KEY_PREFIX = 'codex:'
+const codexTaskBin = infraConfig?.taskService?.backends?.codex?.bin ?? resolveBin('codex', ['/opt/homebrew/bin/codex', '/usr/local/bin/codex', join(homedir(), '.local', 'bin', 'codex')])
 const tmuxCodex = new TmuxCliManager(createCodexProfile({ bin: infraConfig?.taskService?.backends?.codex?.bin ?? undefined }), {
   dbg,
   persistence: {
@@ -1151,6 +1152,7 @@ if (infraConfig?.taskService) {
       buildBackends: (cfg, paths) => createTaskBackends(cfg, paths, {
         openCodeAdapter,
         log: dbg,
+        codexExecBin: codexTaskBin,
         // Same binding store + creation lock chat uses; keyed by workdir so tasks on one workdir share its session.
         openCodeSessionFor: (dir) => getOrCreateOpenCodeSession(`task:workdir:${dir}`, { project: dir, workdir: dir } as NonNullable<ReturnType<typeof resolveRoute>>),
         openCodeSessionMissing: (dir, sessionId) => { evictMissingOpenCodeBinding(openCodeBindings, `task:workdir:${dir}`, sessionId, 'session_missing') },
@@ -1172,7 +1174,7 @@ if (infraConfig?.taskService) {
           },
           codex: {
             manager: tmuxCodex,
-            bin: infraConfig?.taskService?.backends?.codex?.bin ?? resolveBin('codex', ['/opt/homebrew/bin/codex', '/usr/local/bin/codex', join(homedir(), '.local', 'bin', 'codex')]),
+            bin: codexTaskBin,
             // Sandbox is server config only; approvals stay on-request so prompts reach the broker (backend_policy auto-denies them).
             spawnFor: (c) => ({ model: explicitModel(c), sandbox: cfg.backends.codex?.sandbox ?? 'workspace-write', permissionMode: 'on-request' }),
           },

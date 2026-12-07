@@ -155,6 +155,7 @@ export class TaskService {
       supportedFallbackTriggers: c.fallback.supportedFallbackTriggers,
       orderedFallback: c.fallback.orderedFallback, cleanFailureFallback: c.fallback.cleanFailureFallback,
       checkpointHandoff: c.fallback.checkpointHandoff, sameOwnerResetRecovery: c.fallback.sameOwnerResetRecovery, nativeGoal: c.fallback.nativeGoal,
+      toolProfile: c.toolProfile ?? null,
     }))
     const { maxTurnTextBytes: _a, inlineFinalTextBytes: _b, maxSummariesPerPage: _c, preparedTtlSeconds: _d, transitionRequestMaxSeconds: _e, goalCapsuleMaxBytes: _f, ...limits } = LIMITS
     return {

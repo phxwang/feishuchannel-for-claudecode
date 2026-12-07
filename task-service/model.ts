@@ -110,7 +110,7 @@ export interface TaskRecord {
   workdirSource: 'project' | 'dynamic'
   workdir: WorkdirIdentity
   backend: Candidate
-  assignment: { inputKind: 'text' | 'native_goal'; promptSha256: string; contractSha256: string; metadata: Record<string, string> }
+  assignment: { inputKind: 'text' | 'native_goal'; promptSha256: string; contractSha256: string; metadata: Record<string, string>; outputSchema?: Record<string, unknown> }
   policy: TaskPolicy
   fallbackPlanSha256: string
   permissionPolicy: Record<string, unknown> | null
@@ -183,6 +183,8 @@ export interface AttemptRecord {
   ownerReleased: boolean | null
   startedAtMs: number
   endedAtMs: number | null
+  /** Observed by the backend at turn end; absent on records written before this field existed. */
+  observations?: { effectiveModel: string | null; webSearchCount: number | null }
 }
 
 export interface TurnRecord {

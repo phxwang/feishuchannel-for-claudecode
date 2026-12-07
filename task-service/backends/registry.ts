@@ -71,7 +71,9 @@ export class BackendRegistry {
     if (mode === 'broker') return null
     const b = this.config.backends
     switch (c.kind) {
-      case 'codex': return { kind: 'codex', sandbox: b.codex?.sandbox ?? 'workspace-write', dialogs: 'deny' }
+      case 'codex': return c.mode === 'exec'
+        ? { kind: 'codex', mode: 'exec', sandbox: 'read-only', webSearch: b.codex?.exec?.search ?? false, userConfig: b.codex?.exec?.ignoreUserConfig === false ? 'loaded' : 'ignored', dialogs: 'deny' }
+        : { kind: 'codex', sandbox: b.codex?.sandbox ?? 'workspace-write', dialogs: 'deny' }
       case 'claude': return { kind: 'claude', dialogs: 'deny' }
       case 'agy': return { kind: 'agy', permissionMode: b.agy?.permissionMode ?? null, dialogs: 'deny' }
       case 'opencode': return { kind: 'opencode', permissions: 'reject' }

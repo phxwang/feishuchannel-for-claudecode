@@ -16,6 +16,7 @@ const ok = async () => ({ ok: true })
 
 function ctx(over: Partial<AttemptContext> = {}): AttemptContext {
   return {
+    outputSchema: null,
     taskId: 'task_1', executionAttemptId: over.executionAttemptId ?? 'xatt_1', executionId: 'exec_1', turnId: 'turn_1',
     candidate: { kind: 'claude', mode: 'tmux', model: 'opus', variant: null },
     workdir: { canonicalPath: '/w', dev: 1, ino: 1 }, permissionMode: 'broker', runDir: '/tmp', ...over,

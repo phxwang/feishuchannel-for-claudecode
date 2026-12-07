@@ -94,6 +94,8 @@ export function attemptSummary(a: AttemptRecord) {
     blockedReason: a.blockedReason,
     backendSessionId: a.owner.backendSessionId,
     ownerReleased: a.ownerReleased,
+    effectiveModel: a.observations?.effectiveModel ?? null,
+    webSearchCount: a.observations?.webSearchCount ?? null,
     startedAt: formatTimestamp(a.startedAtMs),
     endedAt: ts(a.endedAtMs),
   }

@@ -47,6 +47,21 @@ export const taskServiceConfigSchema = z.object({
       models,
       sandbox: z.enum(['read-only', 'workspace-write']).default('workspace-write'),
       maxConcurrentTasks: cap,
+      /**
+       * `codex/exec`: one fresh `codex exec` process per task, read-only sandbox,
+       * private scratch dir. Present = enabled.
+       */
+      exec: z.object({
+        /**
+         * CODEX_HOME for exec tasks. Optional: defaults to the router user's own
+         * ($CODEX_HOME or ~/.codex), whose config.toml is skipped by ignoreUserConfig.
+         */
+        codexHome: z.string().min(1).optional(),
+        /** Enable live web search (`codex --search`) for every exec task. */
+        search: z.boolean().default(true),
+        /** Pass --ignore-user-config so $CODEX_HOME/config.toml (MCP servers, plugins) is never loaded. */
+        ignoreUserConfig: z.boolean().default(true),
+      }).strict().optional(),
     }).strict().optional(),
     agy: z.object({
       bin: z.string().min(1).nullable().optional(),
@@ -120,5 +135,24 @@ export function finalizeTaskServiceConfig(input: TaskServiceConfigInput, opts: F
     return canonicalPath(p)
   })
 
-  return { ...input, projects, dynamicWorkdirs: { ...dyn, roots: dynRoots, denyPaths } }
+  const backends = finalizeCodexExec(input.backends, home)
+  return { ...input, backends, projects, dynamicWorkdirs: { ...dyn, roots: dynRoots, denyPaths } }
+}
+
+/** The CODEX_HOME codex itself would use for the router user. */
+export function defaultCodexHome(home: string = homedir(), env: NodeJS.ProcessEnv = process.env): string {
+  return env.CODEX_HOME && isAbsolute(env.CODEX_HOME) ? env.CODEX_HOME : join(home, '.codex')
+}
+
+function finalizeCodexExec(backends: TaskServiceConfigInput['backends'], home: string): TaskServiceConfigInput['backends'] {
+  const exec = backends.codex?.exec
+  if (!exec || !backends.codex) return backends
+  const where = 'taskService.backends.codex.exec'
+  if (exec.codexHome !== undefined && !isAbsolute(exec.codexHome)) throw new TaskServiceConfigError(`${where}.codexHome: "${exec.codexHome}" must be absolute`)
+  const codexHome = canonicalPath(exec.codexHome ?? defaultCodexHome(home))
+  // Loading config.toml is only safe from a CODEX_HOME that exists for the router alone.
+  if (!exec.ignoreUserConfig && (exec.codexHome === undefined || codexHome === canonicalPath(join(home, '.codex')))) {
+    throw new TaskServiceConfigError(`${where}: ignoreUserConfig: false requires a dedicated codexHome (not ~/.codex), so the user's MCP servers and plugins are never loaded`)
+  }
+  return { ...backends, codex: { ...backends.codex, exec: { ...exec, codexHome } } }
 }

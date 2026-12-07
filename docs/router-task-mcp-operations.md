@@ -28,7 +28,14 @@ How to enable, use, observe, disable and roll back the router task service and i
      backends:
        opencode: { models: ["deepseek/deepseek-flash"] }   # endpoint/password from agents.opencode
        claude:   { models: ["opus", "sonnet"] }
-       codex:    { models: ["gpt-5.5-codex"], sandbox: workspace-write }
+       codex:
+         models: ["gpt-5.5-codex"]
+         sandbox: workspace-write        # codex/tmux only
+         maxConcurrentTasks: 4           # shared by codex/tmux and codex/exec
+         exec:                           # optional: enables codex/exec (see below)
+           # codexHome: /var/lib/router/codex-home   # optional; default: the router user's $CODEX_HOME or ~/.codex
+           search: true                  # live web search for every exec task (default true)
+           ignoreUserConfig: true        # never load $CODEX_HOME/config.toml (default true)
        agy:      { models: ["<agy model id>"] }
      http:                             # router-task MCP over Streamable HTTP (default: on)
        enabled: true
@@ -43,6 +50,24 @@ How to enable, use, observe, disable and roll back the router task service and i
    - A root may not be `/`, `$HOME`, or contain `$HOME`, the Feishu state directory or `~/.claude`.
    - `taskService.projects.<id>` must exist under top-level `projects`.
    - `codex.sandbox` only accepts `read-only` and `workspace-write`.
+   - `codex.exec.codexHome` must be absolute. `ignoreUserConfig: false` requires an explicit `codexHome` that is not `~/.codex`.
+
+   **`codex/exec` (research tasks).** Each attempt is one fresh `codex [--search] exec --json --sandbox read-only --ignore-user-config --skip-git-repo-check --cd <scratch> [--model M] [--output-schema F] -` process. The prompt goes in on stdin. The process gets only an allowlisted environment (PATH, locale, proxy and CA variables) plus `CODEX_HOME` and a private `HOME`, never the router's own secrets. It runs in a new 0700 scratch directory under the attempt's run dir, and is started in its own process group so cancel and timeout stop codex and every tool subprocess. Set it up once:
+
+   ```sh
+   codex login      # as the router's OS user; exec uses its ~/.codex login
+   ```
+
+   By default exec uses the router user's own login (`$CODEX_HOME`, else `~/.codex`) and always passes `--ignore-user-config`, so that home's `config.toml` (MCP servers, plugins) is never loaded. On EC2 the router runs as its own system user, so this login is already separate from everyone else's. Set `codexHome` only to keep exec's login apart from that user's interactive codex.
+
+   The task's `workdir`/`projectId` is still checked by access control (use a fixed project such as `qtt-peek`), but codex never runs in it. `capabilities()` reports `authentication_invalid` while `auth.json` is missing from that CODEX_HOME.
+
+   - **Model:** sessions are never reused, so `--model` always takes effect. The model codex actually used is read from the thread's rollout (`turn_context.model`) and reported as `executionAttempts[].effectiveModel`, or `null` when it cannot be read. This is why exec does not pass `--ephemeral`. The rollout is deleted when the owner is released, together with the scratch directory. `events.jsonl`, `stderr.log` and `output-schema.json` stay in the run dir for audit.
+   - **Web search:** `executionAttempts[].webSearchCount` counts completed `web_search` items.
+   - **Structured output:** `assignment.outputSchema` (a JSON Schema object, up to 64 KiB) is passed with `--output-schema`. Prepare refuses it with `UNSUPPORTED_CAPABILITY` if any candidate's `toolProfile.outputSchema` is not true. Clients must still validate the result.
+   - **Timeout:** `policy.runTimeoutSeconds` ends the task as `timed_out` (`terminalReason: RUN_TIMEOUT`, not UNKNOWN) and kills the process group. Set it below the client's own deadline.
+   - **Read access:** `--sandbox read-only` blocks writes, not reads. The agent's `HOME` is a private per-attempt directory, but absolute paths that the router's OS user can read are still readable, and with web search on, injected page content could ask for them. Run the router as a dedicated OS user that can read nothing sensitive (wiki R1′), and keep the Feishu state directory and other services' secrets unreadable to it.
+   - **Restart:** stdout is a file, so after a router restart observe() re-reads it. A process that is still alive (checked by pid and start time) keeps being observed. One that exited without `turn.completed` ends as `failed`. The pid is also written to `<runDir>/pid.json` at spawn, so a crash before the engine stores it still lets release find and stop the process. Signals go only to a process group whose leader has the recorded start time (pid-reuse safe).
 
 2. Restart the router:
 
@@ -148,7 +173,10 @@ All backends run through the router's existing execution objects. A task on a wo
 | `claude/tmux` | broker (menus), backend_policy (auto-deny) | backend_unavailable, startup_failed, authentication_invalid (+ authentication_invalid at clean_failure) | The router's `tmuxClaude`, shared with chat. A busy session is refused. Preflight runs `claude auth status --json`; a first-request `verification_required` / `authentication_failed` API error is the clean-failure auth case. |
 | `agy/tmux` | broker (menus), backend_policy (auto-deny) | backend_unavailable, startup_failed | The router's `tmuxAgy`, shared with chat. The quota cooldown is respected. |
 | `codex/tmux` | broker (menus), backend_policy (auto-deny) | backend_unavailable, startup_failed | The Codex profile on the shared tmux manager |
+| `codex/exec` | backend_policy only | backend_unavailable, authentication_invalid, startup_failed | One `codex exec` process per attempt; read-only sandbox, user config.toml ignored, private scratch dir and HOME. `toolProfile` `{webSearch, sandbox: read-only, hostUserTools: false, outputSchema: true, reportsEffectiveModel: true}`. Effects are always `none`. |
 | `fake/exec` | broker, backend_policy | all | Tests only (`backends.fake.enabled`) |
+
+`router_capabilities` reports `toolProfile` for each backend (`null` = the agent inherits the host user's CLI tools, MCP servers and plugins).
 
 A tmux turn in flight lives only in router memory. If the router restarts mid-turn, the task becomes UNKNOWN; use `router_task_cancel` or `admin.ts release`. Input is never resent.
 

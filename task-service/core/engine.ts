@@ -133,6 +133,7 @@ export class Engine implements TimerHost {
       workdir: task.workdir,
       permissionMode: task.policy.permissionMode,
       runDir,
+      outputSchema: task.assignment.outputSchema ?? null,
     }
   }
 

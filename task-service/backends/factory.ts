@@ -10,11 +10,12 @@ import { existsSync } from 'fs'
 import type { OpenCodeAdapter } from '../../adapters/opencode/opencode-adapter'
 import type { TmuxCliManager } from '../../tmux/manager'
 import type { SpawnOptions } from '../../tmux/profile'
-import type { TaskServiceConfig } from '../config'
+import { defaultCodexHome, type TaskServiceConfig } from '../config'
 import type { TaskServicePaths } from '../index'
 import type { Candidate } from '../schema/primitives'
 import type { TaskBackend } from './backend'
 import type { AuthCheck } from './claude-auth'
+import { CodexExecBackend } from './codex-exec'
 import { FakeBackend } from './fake'
 import { OpenCodeTaskBackend } from './opencode'
 import { SharedTmuxBackend, type TmuxTaskKind } from './tmux-shared'
@@ -36,6 +37,8 @@ export interface FactoryDeps {
   openCodeSessionFor?: (directory: string) => Promise<string>
   openCodeSessionMissing?: (directory: string, sessionId: string) => void
   tmux: Partial<Record<TmuxTaskKind, TmuxCliDeps>>
+  /** Binary for `codex/exec` (backends.codex.exec). Defaults to `codex` on PATH. */
+  codexExecBin?: string
   log: (msg: string) => void
 }
 
@@ -63,6 +66,10 @@ export function createTaskBackends(config: TaskServiceConfig, _paths: TaskServic
       kind, manager: t.manager, spawnFor: t.spawnFor, available: binAvailable(t.bin),
       unavailableReason: t.unavailableReason, authCheck: t.authCheck, onStopError: t.onStopError,
     }))
+  }
+  const exec = b.codex?.exec
+  if (exec) {
+    out.push(new CodexExecBackend({ bin: deps.codexExecBin ?? 'codex', codexHome: exec.codexHome ?? defaultCodexHome(), search: exec.search, ignoreUserConfig: exec.ignoreUserConfig, log: deps.log }))
   }
   if (b.fake?.enabled) out.push(new FakeBackend())
   return out

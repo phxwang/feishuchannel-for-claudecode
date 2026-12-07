@@ -238,10 +238,11 @@ function onTurnEnded(engine: Engine, taskId: string, rt: Runtime, ev: Extract<Ba
       process: ev.process,
     }
     const attempt = {
-      ...a, delivery: 'accepted' as const, effectStatus: ev.effects ?? (a.effectStatus === 'none' && rt.activeTools.size === 0 ? a.effectStatus : 'unknown' as const),
+      ...a, delivery: 'accepted' as const, ...(ev.observations ? { observations: ev.observations } : {}), effectStatus: ev.effects ?? (a.effectStatus === 'none' && rt.activeTools.size === 0 ? a.effectStatus : 'unknown' as const),
     }
     const events = [attemptEvent('turn.ended', a, rt.turnId, {
       outcome, delivery: 'accepted', finalTextSha256: turn.finalTextSha256, finalTextBytes: turn.finalTextBytes,
+      ...(ev.observations ? { effectiveModel: ev.observations.effectiveModel, webSearchCount: ev.observations.webSearchCount } : {}),
     })]
     if (ev.outcome === 'completed') {
       const ended = { ...attempt, state: 'ended' as const, outcome: 'completed' as const, endedAtMs: now }

@@ -1,0 +1,112 @@
+/** codex/exec through the full task service: prepare → start → result → close. */
+import { afterEach, describe, expect, test } from 'bun:test'
+import { existsSync, readFileSync } from 'fs'
+import { join } from 'path'
+import { ManualClock } from '../time'
+import { fire } from '../core/timers'
+import { authorization, makeHarness, prepareArgs, tempRoot, waitPhase, type Harness } from '../test-helpers'
+import { CodexExecBackend } from './codex-exec'
+import { installFakeCodex } from './codex-exec-fixture'
+
+const SCHEMA = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false }
+
+let h: Harness | undefined
+afterEach(() => { h?.service.stop(); h = undefined })
+
+function execHarness(scenario: string, clock?: ManualClock) {
+  const dir = tempRoot()
+  const fake = installFakeCodex(dir, scenario)
+  const backend = new CodexExecBackend({ bin: fake.bin, codexHome: fake.codexHome, search: true, ignoreUserConfig: true, pollMs: 20 })
+  h = makeHarness({
+    dir, backends: [backend], clock,
+    config: { backends: { fake: { enabled: true, models: ['fake-a'] }, codex: { exec: { codexHome: fake.codexHome }, maxConcurrentTasks: 2 } } },
+  })
+  return { h, ...fake }
+}
+
+function execArgs(harness: Harness, over: Record<string, any> = {}) {
+  const base = prepareArgs(harness, { permissionMode: 'backend_policy', ...over })
+  const candidate = { kind: 'codex', mode: 'exec', model: 'gpt-6.2-sol', variant: null }
+  return {
+    ...base,
+    backend: candidate,
+    assignment: { ...base.assignment, ...(over.noSchema ? {} : { outputSchema: SCHEMA }) },
+    policy: { ...base.policy, fallback: { ...base.policy.fallback, candidates: [candidate] } },
+  }
+}
+
+async function start(harness: Harness, args: ReturnType<typeof execArgs>) {
+  const prepared = await harness.data('router_task_prepare', args)
+  const started = await harness.data('router_task_start', {
+    taskId: prepared.task.taskId, idempotencyKey: 'start-1', expectedControlVersion: prepared.task.controlVersion,
+    authorization: authorization(args as any, harness.clock),
+  })
+  return started.task
+}
+
+describe('codex/exec task lifecycle', () => {
+  test('capabilities advertise the research tool profile', async () => {
+    const { h } = execHarness('complete')
+    const caps = await h.data('router_capabilities', {})
+    const exec = caps.backends.find((b: any) => b.kind === 'codex' && b.mode === 'exec')
+    expect(exec).toMatchObject({ available: true, permissionModes: ['backend_policy'], toolProfile: { webSearch: true, sandbox: 'read-only', hostUserTools: false, outputSchema: true } })
+  })
+
+  test('completes with structured text, effective model and search count, then releases on close', async () => {
+    const { h, codexHome } = execHarness('complete')
+    const args = execArgs(h)
+    const task = await start(h, args)
+    const q = await waitPhase(h, task.taskId, 'QUIESCENT')
+    expect(q.permissionPolicy).toMatchObject({ kind: 'codex', mode: 'exec', sandbox: 'read-only', webSearch: true, userConfig: 'ignored' })
+
+    const result = await h.data('router_task_result', { taskId: task.taskId })
+    expect(result.turns[0].finalText).toBe('{"answer":"ok"}')
+    expect(result.executionAttempts[0]).toMatchObject({ effectiveModel: 'gpt-6.2-sol', webSearchCount: 1, effectStatus: 'none' })
+    const schemaArg = readFileSync(join(codexHome, 'last-args'), 'utf8').split('\n')
+    expect(JSON.parse(readFileSync(schemaArg[schemaArg.indexOf('--output-schema') + 1], 'utf8'))).toEqual(SCHEMA)
+
+    const closed = await h.data('router_task_close', { taskId: task.taskId, idempotencyKey: 'close-1', expectedControlVersion: q.controlVersion, expectedOwner: { executionId: q.owner.executionId, generation: q.owner.generation }, reason: 'done' })
+    expect(['FINALIZING', 'CLOSED']).toContain(closed.task.phase)
+    const c = await waitPhase(h, task.taskId, 'CLOSED')
+    expect(c.cleanup.ownerReleased).toBe(true)
+    expect(existsSync(join(codexHome, 'sessions', '2026', '12', '07'))).toBe(true)
+    expect(readdirCount(join(codexHome, 'sessions', '2026', '12', '07'))).toBe(0)
+  })
+
+  test('the run timeout ends a hanging exec task as timed_out (not UNKNOWN) and kills the process', async () => {
+    const clock = new ManualClock()
+    const { h } = execHarness('hang', clock)
+    const task = await start(h, execArgs(h, { runTimeoutSeconds: 10 }))
+    await waitPhase(h, task.taskId, 'ACTIVE')
+    clock.advance(11_000)
+    fire(h.service.engine, task.taskId)
+    const c = await waitPhase(h, task.taskId, 'CLOSED', 5000)
+    expect(c.terminalReason).toBe('RUN_TIMEOUT')
+    expect(c.executionOutcome).toBe('timed_out')
+    expect(c.cleanup.ownerReleased).toBe(true)
+  })
+
+  test('outputSchema is refused for a backend that cannot honor it', async () => {
+    const { h } = execHarness('complete')
+    const args = prepareArgs(h)
+    const r = await h.call('router_task_prepare', { ...args, assignment: { ...args.assignment, outputSchema: SCHEMA } })
+    expect(r.error?.code).toBe('UNSUPPORTED_CAPABILITY')
+  })
+
+  test('outputSchema must be an object schema', async () => {
+    const { h } = execHarness('complete')
+    const args = execArgs(h)
+    const r = await h.call('router_task_prepare', { ...args, assignment: { ...args.assignment, outputSchema: { type: 'string' } } })
+    expect(r.error?.code).toBe('INVALID_REQUEST')
+  })
+
+  test('broker permission mode is refused (exec has no interactive approvals)', async () => {
+    const { h } = execHarness('complete')
+    const r = await h.call('router_task_prepare', execArgs(h, { permissionMode: 'broker' }))
+    expect(r.ok).toBe(false)
+  })
+})
+
+function readdirCount(dir: string): number {
+  return require('fs').readdirSync(dir).length
+}
