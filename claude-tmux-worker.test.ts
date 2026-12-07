@@ -395,6 +395,67 @@ describe('parseDialogOptions', () => {
     ])
   })
 
+  // Captured verbatim (2026-12-07) from a real qtt tmux session: an
+  // AskUserQuestion dialog with option previews renders the options on the
+  // left and a preview box on the right of the same rows, then a notes hint,
+  // a rule and an unnumbered "Chat about this" — reported live as "no card"
+  // because the preview rows after option 2 failed the bottom-of-pane check.
+  const realPreviewAskUserQuestionDialog = [
+    '⏺ Review fixes are pushed. I need you to choose an option first. · summary',
+    '',
+    '────────────────────────────────────────────────────────────────────────────────',
+    ' ☐ Router config',
+    '',
+    '│ Where should the one global Router configuration (endpoint, token file, client id, workdir, backend/model, run timeout) live? A strategy would keep only its task content (prompt, result schema, deadline) and never',
+    '│ state any Router value.',
+    '',
+    '❯ 1. One host file                ┌────────────────────────────────────────────────────────────────────┐',
+    '    (Recommended)                 │ /srv/qtt/router.json  (one per host, 0600)                         │',
+    '  2. Deploy controller config     │ {                                                                  │',
+    '                                  │   "schema": "platform-router/v1",                                  │',
+    '                                  │   "run_timeout_seconds": 540                                       │',
+    '                                  │ }                                                                  │',
+    '                                  │                                                                    │',
+    '                                  │ Peek profile:                                                      │',
+    '                                  │   platform.enrichment: {deadline_seconds, background}              │',
+    '                                  └────────────────────────────────────────────────────────────────────┘',
+    '',
+    '                                  Notes: press n to add notes',
+    '',
+    '────────────────────────────────────────────────────────────────────────────────',
+    '  Chat about this',
+    '',
+    'Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel',
+  ].join('\n')
+
+  test('detects an AskUserQuestion dialog rendered with a side-by-side preview box', () => {
+    const dialog = parseDialogOptions(realPreviewAskUserQuestionDialog)
+    expect(dialog).not.toBeNull()
+    expect(dialog!.options).toEqual([
+      { number: '1', label: 'One host file' },
+      { number: '2', label: 'Deploy controller config' },
+    ])
+    expect(dialog!.question).toBe(
+      'Where should the one global Router configuration (endpoint, token file, client id, workdir, backend/model, run timeout) live? '
+      + 'A strategy would keep only its task content (prompt, result schema, deadline) and never state any Router value.',
+    )
+    expect(dialog!.context).toBe('☐ Router config')
+  })
+
+  test('still rejects a preview-shaped list once the normal input box is back below it', () => {
+    const finished = [
+      '❯ 1. One host file                ┌──────────┐',
+      '  2. Deploy controller config     │ {        │',
+      '                                  └──────────┘',
+      '',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  ⏸ manual mode on · ? for shortcuts',
+    ].join('\n')
+    expect(parseDialogOptions(finished)).toBeNull()
+  })
+
   // Captured verbatim (2026-11-13) from a real qtt tmux session: the
   // assistant's finished reply explained a data pipeline as a numbered
   // "1. ... 2. ... 3. ..." list, and a real WebFetch permission dialog

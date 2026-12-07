@@ -61,6 +61,15 @@ const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g
 const SOLID_RULE_RE = /^\s*─{3,}\s*$/
 /** Lines that belong to the conversation above the dialog, not the dialog itself. */
 const TRANSCRIPT_MARKER_RE = /^\s*[⏺⎿✻❯]/
+/** AskUserQuestion's footer pieces that trail its options: the notes hint and the unnumbered "Chat about this" entry (numbered in the plain layout, bare in the preview layout). */
+const NOTES_HINT_RE = /^\s*Notes: press n to add notes\s*$/
+const CHAT_ABOUT_THIS_RE = /^\s*Chat about this\s*$/
+/** The top edge of AskUserQuestion's preview box, drawn on the same row as option 1 to its right. */
+const PREVIEW_BOX_TOP_RE = /\s{2,}┌─+┐\s*$/
+/** A preview-box column on a row: two+ spaces then a box edge, through the end of the row. The leading spaces keep a `│ ` question line at column 0 untouched. */
+const PREVIEW_BOX_COLUMN_RE = /\s{2,}[┌│└].*$/
+/** A question wrapped inside AskUserQuestion's left-ruled box: `│ text`. */
+const RULED_QUESTION_RE = /^│\s?/
 /** Bounds on dialog context so a huge command can't flood the card; the lines nearest the question are kept. */
 const MAX_CONTEXT_LINES = 12
 const MAX_CONTEXT_LINE_CHARS = 300
@@ -89,6 +98,33 @@ const escapeForCharClass = (s: string) => s.replace(/[\\\]^-]/g, '\\$&')
 
 function optionLineRe(cursorChars: string): RegExp {
   return new RegExp(`^\\s*(?:[${escapeForCharClass(cursorChars)}]\\s*)?(\\d+)\\.\\s+(.+?)\\s*$`)
+}
+
+/**
+ * AskUserQuestion with option previews draws a box to the right of the
+ * options, sharing their rows. Returns the lines with that box column cut
+ * off from the option-1 row down, so labels come out clean and the box's own
+ * rows read as blank. Lines are returned unchanged when there's no preview box.
+ */
+function withoutPreviewBox(lines: readonly string[], optionRe: RegExp): string[] {
+  const boxRow = lines.findIndex(l => PREVIEW_BOX_TOP_RE.test(l) && optionRe.exec(l.replace(PREVIEW_BOX_COLUMN_RE, ''))?.[1] === '1')
+  if (boxRow === -1) return [...lines]
+  return lines.map((l, i) => (i < boxRow ? l : l.replace(PREVIEW_BOX_COLUMN_RE, '')))
+}
+
+/**
+ * The question above an option block, and where it starts. A question wrapped
+ * inside a left-ruled box (`│ ...` rows) is joined back into one line.
+ */
+function questionAbove(lines: readonly string[], firstOptionIdx: number): { question: string; startIdx: number } {
+  let idx = firstOptionIdx - 1
+  while (idx >= 0 && (lines[idx].trim() === '' || DIVIDER_LINE_RE.test(lines[idx]))) idx--
+  if (idx < 0) return { question: '', startIdx: -1 }
+  if (!RULED_QUESTION_RE.test(lines[idx])) return { question: lines[idx].trim(), startIdx: idx }
+  let start = idx
+  while (start > 0 && RULED_QUESTION_RE.test(lines[start - 1]) && lines[start - 1].replace(RULED_QUESTION_RE, '').trim() !== '') start--
+  const question = lines.slice(start, idx + 1).map(l => l.replace(RULED_QUESTION_RE, '').trim()).join(' ')
+  return { question, startIdx: start }
 }
 
 /** Strip SGR color/style escape codes so layout-based parsing sees plain text. */
@@ -121,8 +157,10 @@ export function stripAnsi(text: string): string {
  */
 export function parseDialogOptions(paneText: string, opts: DialogParseOptions = {}): Dialog | null {
   const optionRe = optionLineRe(opts.cursorChars ?? '❯')
-  const trailingRes = [TRAILING_DECORATION_RE, ESC_HINT_RE, ...(opts.extraTrailingRes ?? [])]
-  const lines = paneText.split('\n')
+  const trailingRes = [
+    TRAILING_DECORATION_RE, ESC_HINT_RE, NOTES_HINT_RE, CHAT_ABOUT_THIS_RE, SOLID_RULE_RE, ...(opts.extraTrailingRes ?? []),
+  ]
+  const lines = withoutPreviewBox(paneText.split('\n'), optionRe)
   const blocks: { firstOptionIdx: number; lastOptionIdx: number; options: DialogOption[] }[] = []
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(optionRe)
@@ -162,14 +200,8 @@ export function parseDialogOptions(paneText: string, opts: DialogParseOptions = 
     }
     if (!isBottomOfPane) continue
 
-    let questionIdx = -1
-    for (let i = firstOptionIdx - 1; i >= 0; i--) {
-      if (lines[i].trim() === '' || DIVIDER_LINE_RE.test(lines[i])) continue
-      questionIdx = i
-      break
-    }
-    const question = questionIdx >= 0 ? lines[questionIdx].trim() : ''
-    const context = questionIdx >= 0 ? dialogContextAbove(lines, questionIdx) : undefined
+    const { question, startIdx } = questionAbove(lines, firstOptionIdx)
+    const context = startIdx >= 0 ? dialogContextAbove(lines, startIdx) : undefined
     return {
       kind: 'numbered',
       question: question || opts.fallbackQuestion || 'Claude 需要你的输入',
