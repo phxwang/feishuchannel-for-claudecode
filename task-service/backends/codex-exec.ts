@@ -24,7 +24,7 @@ import type {
   ReleaseResult, SubmitResult, TaskBackend, ToolProfile, TurnProcess,
 } from './backend'
 import { notSent } from './backend'
-import { CodexExecEventMapper, findRollout, readEffectiveModel } from './codex-exec-events'
+import { CodexExecEventMapper, failureCodeOf, findRollout, readEffectiveModel } from './codex-exec-events'
 import { buildExecArgs, execEnv, isAlive, ownsGroup, settledIdentity, signalOwnedGroup, waitFor } from './codex-exec-process'
 
 export interface CodexExecOptions {
@@ -54,6 +54,9 @@ const TRIGGERS: BackendCapabilities['fallback']['supportedFallbackTriggers'] = [
   { code: 'backend_unavailable', stage: 'before_delivery' },
   { code: 'authentication_invalid', stage: 'before_delivery' },
   { code: 'startup_failed', stage: 'before_delivery' },
+  // An expired or rejected login is only discovered after the prompt is sent.
+  // Safe to hand over: a read-only exec run never has effects outside its scratch dir.
+  { code: 'authentication_invalid', stage: 'clean_failure' },
 ]
 
 interface LiveProcess { exit: TurnProcess | null }
@@ -92,7 +95,7 @@ export class CodexExecBackend implements TaskBackend {
       kind: this.kind, mode: this.mode, available: !problem, availabilityReason: problem?.detail ?? null,
       features: { isolatedSession: true, samePrimaryTurns: false, recoverAcceptedTurn: true, permissionReply: false, cancel: true, eventReplay: true },
       permissionModes: ['backend_policy'],
-      fallback: { orderedFallback: true, supportedFallbackTriggers: TRIGGERS, cleanFailureFallback: false, checkpointHandoff: false, sameOwnerResetRecovery: false, nativeGoal: false },
+      fallback: { orderedFallback: true, supportedFallbackTriggers: TRIGGERS, cleanFailureFallback: true, checkpointHandoff: false, sameOwnerResetRecovery: false, nativeGoal: false },
       toolProfile: this.toolProfile(),
     }
   }
@@ -206,6 +209,7 @@ export class CodexExecBackend implements TaskBackend {
     const rollout = mapper.threadId ? findRollout(this.opts.codexHome, mapper.threadId) : null
     const observations = { effectiveModel: rollout ? readEffectiveModel(rollout) : null, webSearchCount: mapper.webSearchCount }
     const completed = mapper.terminal?.kind === 'completed'
+    const codexMessage = mapper.terminal?.kind === 'failed' ? mapper.terminal.detail : mapper.lastError
     const why = mapper.lastError ?? stderrTail(ctx.runDir)
     const stopReason = mapper.terminal?.kind === 'failed'
       ? mapper.terminal.detail
@@ -216,7 +220,7 @@ export class CodexExecBackend implements TaskBackend {
       finalText: completed ? mapper.finalText : null,
       protocol: { backendFinished: mapper.terminal !== null, activeToolCount: mapper.activeToolCount, stopReason },
       process: proc,
-      ...(completed ? {} : { failureCode: 'execution_failed' as const }),
+      ...(completed ? {} : { failureCode: failureCodeOf(codexMessage) }),
       // Read-only sandbox and no user tools: a run cannot write outside its own scratch dirs.
       effects: 'none',
       observations,
