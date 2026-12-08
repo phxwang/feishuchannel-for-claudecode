@@ -109,8 +109,13 @@ export type BackendEvent =
   | { type: 'delivery'; status: 'not_sent'; failure: NotSent }
   | { type: 'delivery'; status: 'unknown'; detail: string }
   | { type: 'handle'; handle: BackendHandle }
-  /** `snapshot` replaces the stream's full text so far; `append` adds to it. */
-  | { type: 'text'; streamId: string; text: string; mode: 'snapshot' | 'append' }
+  /**
+   * `snapshot` replaces the stream's full text so far; `append` adds to it;
+   * `cumulative` is the full text so far that may lag behind what is already
+   * recorded (a turn re-read from its start after a router restart): only the
+   * part beyond the recorded text is new.
+   */
+  | { type: 'text'; streamId: string; text: string; mode: 'snapshot' | 'append' | 'cumulative' }
   | { type: 'tool'; toolCallId: string; name: string; status: 'started' | 'completed' | 'failed'; detail?: string }
   | { type: 'permission.requested'; backendRequestId: string; toolCallId: string | null; toolName: string; description: string }
   | { type: 'permission.cleared'; backendRequestId: string }
@@ -154,7 +159,16 @@ export interface TaskBackend {
   release(ctx: AttemptContext, handle: BackendHandle, graceMs: number): Promise<ReleaseResult>
   /** Recovery: where is this turn now? */
   locate(ctx: AttemptContext, handle: BackendHandle): Promise<LocateResult>
+  /**
+   * Planned router restart: persist whatever the next router needs to keep
+   * observing this attempt's turn (written under ctx.runDir). Backends whose
+   * persisted handle is already enough omit this and declare
+   * `recoverAcceptedTurn`. Never touches the running turn.
+   */
+  prepareHandoff?(ctx: AttemptContext, handle: BackendHandle): Promise<HandoffResult>
 }
+
+export type HandoffResult = { ok: true } | { ok: false; detail: string }
 
 export function emptyHandle(backendTurnId: string): BackendHandle {
   return { backendSessionId: null, backendTurnId, pid: null, pgid: null, processStartIdentity: null, extra: {} }

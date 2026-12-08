@@ -141,7 +141,7 @@ export function replyPermission(engine: Engine, a: ControlBase & { turnId: strin
   return { data: { accepted: true, task: snapshotOf(engine, t.taskId) }, after }
 }
 
-function recordPermissionResult(engine: Engine, taskId: string, attempt: AttemptRecord, permissionRequestId: string, decision: string, revision: string, result: 'confirmed' | 'unknown') {
+export function recordPermissionResult(engine: Engine, taskId: string, attempt: AttemptRecord, permissionRequestId: string, decision: string, revision: string, result: 'confirmed' | 'unknown') {
   engine.commitForAttempt(taskId, attempt.executionAttemptId, (t, a) => {
     const p = t.permissions.find(x => x.permissionRequestId === permissionRequestId)
     if (!p || p.state !== 'decided') return null

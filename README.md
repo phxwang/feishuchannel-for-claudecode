@@ -259,7 +259,11 @@ launchctl print gui/$(id -u)/com.you.feishuchannel-router | head -5
 
 ```bash
 launchctl kickstart -k gui/$(id -u)/com.you.feishuchannel-router
+# or, with a report on running router-task tasks (each should be handed off and taken back):
+bun run router:restart -- com.you.feishuchannel-router
 ```
+
+A restart sends SIGTERM, and the router hands its running router-task tasks to the next one (see `docs/router-task-mcp-operations.md` §4a).
 
 **Which code change needs which action** — the two halves of this plugin are deployed completely differently:
 

@@ -17,6 +17,12 @@
  *   /goal hold <condition>
  *              a goal that stays active: one unmet turn, then idle
  *   /goal clear  clears an active goal (goal_status met+sentinel, like Claude)
+ *   slow <ms> <text>
+ *              a turn that streams "STEP 1: <text>", then after <ms> ms
+ *              "STEP 2: <text>" and Stops
+ *   ask <text>   a turn that shows a numbered permission menu at the bottom
+ *              of the pane and waits: "1" + Enter → "ALLOWED: <text>",
+ *              "2" + Enter → "DENIED: <text>", then Stop
  *   hang <text>  a turn that streams "WORKING: <text>" and never finishes on
  *              its own. Escape interrupts it the way Claude Code does: a
  *              "[Request interrupted by user]" record and NO Stop hook
@@ -59,7 +65,28 @@ function startGoal(text: string) {
 }
 
 let hanging = false
+/** Text of the `ask` turn whose permission menu is showing. */
+let asking: string | null = null
 const ESC = '\x1b'
+
+const say = (text: string) => record({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } })
+const stop = () => writeFileSync(stopSignal, String(Date.now()))
+
+async function slowTurn(ms: number, text: string) {
+  say(`STEP 1: ${text}`)
+  await sleep(ms)
+  say(`STEP 2: ${text}`)
+  stop()
+  process.stdout.write('\n❯ ')
+}
+
+function answerMenu(choice: string) {
+  const text = asking!
+  asking = null
+  say(`${choice === '1' ? 'ALLOWED' : 'DENIED'}: ${text}`)
+  stop()
+  process.stdout.write('\x1b[2J\x1b[H❯ ')
+}
 
 function interruptTurn() {
   if (!hanging) return
@@ -84,6 +111,22 @@ process.stdin.on('data', (chunk: string) => {
     const text = buffer.slice(0, nl).trim()
     buffer = buffer.slice(nl + 1)
     if (!text) continue
+    if (asking !== null) {
+      if (text === '1' || text === '2') answerMenu(text)
+      continue
+    }
+    const slow = /^slow (\d+) (.+)$/.exec(text)
+    if (slow) {
+      record({ type: 'user', message: { role: 'user', content: text } })
+      void slowTurn(Number(slow[1]), slow[2])
+      continue
+    }
+    if (text.startsWith('ask ')) {
+      record({ type: 'user', message: { role: 'user', content: text } })
+      asking = text.slice(4)
+      process.stdout.write('\x1b[2J\x1b[HAllow Bash(ls)?\n❯ 1. Yes\n  2. No\n')
+      continue
+    }
     if (text === '/goal clear') {
       if (goalActive) goalStatus({ met: true, sentinel: true })
       goalActive = false

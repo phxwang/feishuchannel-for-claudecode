@@ -17,7 +17,11 @@ import { requestFinalize } from './finalize'
 import { OperationRunner } from './operations'
 import { loadCandidateCaps, prepareTask } from './prepare'
 import { Queries } from './queries'
+import { handOffAll, type HandoffReport } from './handoff'
 import { startupRecovery } from './recovery'
+
+/** Cap on the whole shutdown handoff; launchd allows 20 s before SIGKILL. */
+export const DEFAULT_HANDOFF_TIMEOUT_MS = 5000
 import { armTimer } from './timers'
 import { newId } from '../ids'
 
@@ -64,8 +68,21 @@ export class TaskService {
   }
 
   private stopped = false
+  /** Set once a planned-restart handoff has begun: every mutation is refused (retryable) from then on. */
+  private handingOff = false
 
   stop(): void { this.stopped = true; this.engine.stop() }
+
+  /**
+   * Planned restart: close admission, stop the engine (no observer commits
+   * after this point), then hand every running attempt to the next router.
+   * Tasks not handed off within `timeoutMs` take the ordinary restart path.
+   */
+  async handoff(timeoutMs = DEFAULT_HANDOFF_TIMEOUT_MS): Promise<HandoffReport> {
+    this.handingOff = true
+    this.stop()
+    return handOffAll(this.engine, Date.now() + timeoutMs)
+  }
 
   /** Tasks not CLOSED (including UNKNOWN) keep the router from idling out. */
   hasLiveWork(): boolean {
@@ -110,6 +127,9 @@ export class TaskService {
 
   private async mutate(tool: ToolName, a: Record<string, any>, requestId: string): Promise<Envelope> {
     const e = this.engine
+    if (this.handingOff) {
+      throw new DomainError('SERVICE_UNAVAILABLE', 'The router is restarting; retry this request in a few seconds.', { retryAfterMs: 3000 }, { retryable: true })
+    }
     const creating = tool === 'router_task_prepare' || tool === 'router_task_start'
     if (creating && this.recovering) throw new DomainError('RECOVERY_IN_PROGRESS', 'Recovery is still running.', { retryAfterMs: 1000 })
     if (creating && this.o.drain) throw new DomainError('SERVICE_UNAVAILABLE', 'The task service is draining; new tasks are not accepted.', {}, { retryable: false })

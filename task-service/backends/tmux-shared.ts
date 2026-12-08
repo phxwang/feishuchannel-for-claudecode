@@ -9,18 +9,19 @@
  * Contract inherited from the manager: sendAndAwaitReply throwing means the
  * message never reached the CLI (pre-delivery, safe to fall back).
  */
-import { DIALOG_ESCAPE_CHOICE, type TmuxCliManager, type WaitEndReason } from '../../tmux/manager'
+import { DIALOG_ESCAPE_CHOICE, type ReplyAnchor, type SendAndAwaitReplyOptions, type TmuxCliManager, type WaitEndReason } from '../../tmux/manager'
 import type { GoalState } from '../../tmux/goal'
 import { stripAnsi, type Dialog } from '../../tmux/dialog'
 import { runTmux } from '../../tmux/tmux-exec'
 import type { SpawnOptions } from '../../tmux/profile'
 import type { Candidate } from '../schema/primitives'
 import {
-  notSent, type AttemptContext, type BackendCapabilities, type BackendEvent, type BackendHandle,
+  notSent, type AttemptContext, type BackendCapabilities, type BackendEvent, type BackendHandle, type HandoffResult,
   type LocateResult, type NotSent, type OpenResult, type ReleaseResult, type SubmitResult, type TaskBackend,
 } from './backend'
 import type { AuthCheck } from './claude-auth'
 import { describeDialog, dialogRequestId, findDenyOption, permissionPair } from './dialog-permission'
+import { readHandoff, removeHandoff, writeHandoff } from './tmux-handoff'
 
 export type TmuxTaskKind = 'claude' | 'agy' | 'codex'
 
@@ -47,6 +48,18 @@ interface PendingDialog { requestId: string; dialog: Dialog; resolve: (choice: n
 
 interface Run {
   workdir: string
+  /** The assignment text, as pasted (the manager matches stops against it). */
+  prompt: string
+  /** Where the reply wait started reading; known right before the paste. Needed for a handoff. */
+  anchor: ReplyAnchor | null
+  /** The wait rejected: the input provably never reached the CLI. */
+  notDelivered: boolean
+  /** Handed to the next router: this process must leave the handoff record alone from now on. */
+  handedOff: boolean
+  /** Continues a handed-off wait: text is re-read from the turn's start and emitted as `cumulative`. */
+  resumed: boolean
+  /** Reply text so far (a resumed run emits it as `cumulative`, so a re-read never duplicates). */
+  text: string
   queue: BackendEvent[]
   wake: (() => void) | null
   done: boolean
@@ -62,6 +75,8 @@ interface Run {
   /** `/goal clear` already typed for this run. */
   goalCleared: boolean
   toolSeq: number
+  /** Separate from toolSeq so tool ids re-read from the transcript after a restart match the originals. */
+  dialogSeq: number
   openTools: string[]
   pending: Map<string, PendingDialog>
   finished: Promise<void>
@@ -155,16 +170,37 @@ export class SharedTmuxBackend implements TaskBackend {
     if (goalInput && !this.supportsGoals()) return notSent('capability_unavailable', `${this.kind} has no native goal support`)
     const workdir = ctx.workdir.canonicalPath
     if (this.o.manager.isBusy(workdir)) return notSent('backend_unavailable', `the ${this.kind} session for this workdir is busy`)
-    const run: Run = {
-      workdir, queue: [], wake: null, done: false, delivered: false, interrupted: false, stopError: null, stopCode: null, endReason: null,
-      goalInput, goal: 'none', goalCleared: false, toolSeq: 0, openTools: [], pending: new Map(), finished: Promise.resolve(),
-    }
+    const run = newRun(workdir, input.prompt, goalInput)
     this.runs.set(ctx.executionAttemptId, run)
+    this.follow(ctx, run, opts => this.o.manager.sendAndAwaitReply(workdir, input.prompt, opts), err => {
+      // By the manager's contract a throw means the input never reached the CLI.
+      run.notDelivered = true
+      return { type: 'delivery', status: 'not_sent', failure: notSent('startup_failed', errorText(err), true) }
+    })
+    return { kind: 'pending' }
+  }
+
+  /**
+   * Run one reply wait for `run` and translate it into backend events. The
+   * same callbacks serve the original wait and a wait resumed after a
+   * planned router restart, so both produce identical events.
+   */
+  private follow(ctx: AttemptContext, run: Run, wait: (opts: SendAndAwaitReplyOptions) => Promise<string>, onReject: (err: unknown) => BackendEvent): void {
+    const workdir = run.workdir
     const push = (e: BackendEvent) => { run.queue.push(e); run.wake?.() }
     const delivered = () => { if (!run.delivered) { run.delivered = true; push({ type: 'delivery', status: 'accepted' }) } }
-    run.finished = this.o.manager.sendAndAwaitReply(workdir, input.prompt, {
+    run.finished = wait({
       ...this.o.spawnFor(ctx.candidate, workdir),
-      onTextChunk: text => { delivered(); push({ type: 'text', streamId: 'reply', text, mode: 'append' }) },
+      onAnchor: anchor => { run.anchor = anchor },
+      onTextChunk: text => {
+        delivered()
+        run.text += text
+        if (!run.resumed) { push({ type: 'text', streamId: 'reply', text, mode: 'append' }); return }
+        // Re-read from the turn's start: the full text so far, one queued event at a time (keeps it linear).
+        const last = run.queue[run.queue.length - 1]
+        if (last?.type === 'text') run.queue[run.queue.length - 1] = { ...last, text: run.text }
+        else push({ type: 'text', streamId: 'reply', text: run.text, mode: 'cumulative' })
+      },
       onProgress: events => {
         delivered()
         for (const ev of events) {
@@ -180,36 +216,22 @@ export class SharedTmuxBackend implements TaskBackend {
     }).then(reply => {
       delivered()
       for (const id of run.openTools.splice(0)) push({ type: 'tool', toolCallId: id, name: 'tool', status: 'completed' })
-      // Only a real end of turn is a completion; giving up (session killed by /restart, timeout, idle, dropped dialog) is not.
-      // A /goal task is complete only once its goal is achieved (cleared, interrupted or never set is not).
-      const turnStopped = run.endReason !== null && COMPLETED_REASONS.has(run.endReason)
-      const goalMissed = run.goalInput && run.goal !== 'achieved'
-      const finishedTurn = turnStopped && !goalMissed
-      const outcome = run.interrupted ? 'cancelled' : run.stopError || !finishedTurn ? 'failed' : 'completed'
-      const authFailed = run.stopCode !== null && AUTH_ERROR_CODES.has(run.stopCode)
-      const unfinishedReason = !turnStopped ? `reply wait ended: ${run.endReason ?? 'unknown'}` : `goal ${run.goal}, not achieved`
-      push({
-        type: 'turn.ended', outcome, finalText: reply || null,
-        protocol: {
-          backendFinished: finishedTurn, activeToolCount: 0,
-          stopReason: run.stopError ?? (run.interrupted ? 'interrupted' : finishedTurn ? null : unfinishedReason),
-        },
-        process: { exitCode: null, signal: null, controlledShutdown: run.interrupted },
-        ...(outcome === 'failed' ? { failureCode: authFailed ? 'authentication_invalid' as const : 'execution_failed' as const } : {}),
-        // An auth rejection with no tool call means nothing ran: the request itself was refused.
-        effects: run.toolSeq === 0 && (!run.stopError || authFailed) ? 'none' : 'unknown',
-      })
-    }, err => {
-      // By the manager's contract a throw means the input never reached the CLI.
-      push({ type: 'delivery', status: 'not_sent', failure: notSent('startup_failed', err instanceof Error ? err.message : String(err), true) })
-    }).finally(() => { run.done = true; run.wake?.() })
-    return { kind: 'pending' }
+      push(turnEnded(run, reply))
+    }, err => { push(onReject(err)) }).finally(() => {
+      run.done = true
+      // A handoff record is only needed while the turn runs; a later planned restart writes a fresh one.
+      // Never by a run already handed off: the next router still needs it, however this process's wait ends.
+      if (!run.handedOff) removeHandoff(ctx.runDir)
+      run.wake?.()
+    })
   }
 
   private onDialog(ctx: AttemptContext, run: Run, dialog: Dialog, push: (e: BackendEvent) => void): Promise<number> {
+    // Handed off: the next router answers this menu. Never answer it from here too (no settle: the wait just stops).
+    if (run.handedOff) return new Promise<number>(() => {})
     if (ctx.permissionMode !== 'broker') {
       const deny = findDenyOption(dialog)
-      push({ type: 'tool', toolCallId: `dlg${++run.toolSeq}`, name: 'permission', status: 'failed', detail: `denied by backend_policy: ${describeDialog(dialog)}` })
+      push({ type: 'tool', toolCallId: `dlg${++run.dialogSeq}`, name: 'permission', status: 'failed', detail: `denied by backend_policy: ${describeDialog(dialog)}` })
       return Promise.resolve(deny ? Number(deny.number) : DIALOG_ESCAPE_CHOICE)
     }
     const requestId = dialogRequestId(dialog)
@@ -222,8 +244,8 @@ export class SharedTmuxBackend implements TaskBackend {
   }
 
   async *observe(ctx: AttemptContext, _h: BackendHandle, signal: AbortSignal): AsyncIterable<BackendEvent> {
-    const run = this.runs.get(ctx.executionAttemptId)
-    if (!run) { yield { type: 'lost', detail: 'the router restarted while this turn was in flight; its reply cannot be recovered' }; return }
+    const run = this.runs.get(ctx.executionAttemptId) ?? this.resume(ctx)
+    if (!run) { yield { type: 'lost', detail: 'the router restarted while this turn was in flight without a handoff; its reply cannot be recovered' }; return }
     while (!signal.aborted) {
       const next = run.queue.shift()
       if (next) {
@@ -243,7 +265,8 @@ export class SharedTmuxBackend implements TaskBackend {
   async replyPermission(ctx: AttemptContext, _h: BackendHandle, backendRequestId: string, decision: 'allow_once' | 'deny_once'): Promise<'confirmed' | 'unknown'> {
     const run = this.runs.get(ctx.executionAttemptId)
     const p = run?.pending.get(backendRequestId)
-    if (!run || !p) return 'unknown'
+    // Handed off: the next router answers the menu; a key pressed from here too could land twice.
+    if (!run || !p || run.handedOff) return 'unknown'
     const pair = permissionPair(p.dialog)
     const option = decision === 'allow_once' ? pair?.allow : (pair?.deny ?? findDenyOption(p.dialog))
     p.resolve(option ? Number(option.number) : DIALOG_ESCAPE_CHOICE)
@@ -306,7 +329,11 @@ export class SharedTmuxBackend implements TaskBackend {
    */
   async release(ctx: AttemptContext, h: BackendHandle, graceMs: number): Promise<ReleaseResult> {
     const run = this.runs.get(ctx.executionAttemptId)
-    if (!run) return this.releaseOrphan(ctx, h, graceMs)
+    if (!run) {
+      const orphan = await this.releaseOrphan(ctx, h, graceMs)
+      if (orphan.released === true) removeHandoff(ctx.runDir)
+      return orphan
+    }
     if (!run.done) {
       await this.interrupt(ctx)
       const settled = await Promise.race([run.finished.then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), graceMs))])
@@ -314,6 +341,7 @@ export class SharedTmuxBackend implements TaskBackend {
     }
     const goalNote = await this.disarmGoal(run)
     this.runs.delete(ctx.executionAttemptId)
+    removeHandoff(ctx.runDir)
     return { released: true, backgroundWorkSettled: true, detail: `turn ended; shared ${this.kind} session for the workdir kept${goalNote}` }
   }
 
@@ -344,9 +372,88 @@ export class SharedTmuxBackend implements TaskBackend {
     }
   }
 
-  async locate(ctx: AttemptContext): Promise<LocateResult> {
+  async locate(ctx: AttemptContext, h?: BackendHandle): Promise<LocateResult> {
     const run = this.runs.get(ctx.executionAttemptId)
-    if (!run) return 'unreachable'
-    return run.done ? 'ended' : 'running'
+    if (run) return run.done ? 'ended' : 'running'
+    // Handed off by the previous router: observe() resumes from the handoff (and finds a turn that already ended).
+    if (!readHandoff(ctx.runDir)) return 'unreachable'
+    const name = h?.backendSessionId ?? this.o.manager.profile.sessionName(ctx.workdir.canonicalPath)
+    return (await runTmux(['has-session', '-t', name])).ok ? 'running' : 'missing'
   }
+
+  /**
+   * Planned router restart: persist the reply wait's anchor so the next
+   * router's observe() can continue it. Only once the input is (about to be)
+   * pasted; before that the anchor is unknown and the ordinary restart path
+   * applies.
+   */
+  async prepareHandoff(ctx: AttemptContext): Promise<HandoffResult> {
+    const run = this.runs.get(ctx.executionAttemptId)
+    if (!run) return { ok: false, detail: 'this router is not following the turn' }
+    if (run.notDelivered) return { ok: false, detail: 'the input never reached the CLI' }
+    if (!run.anchor) return { ok: false, detail: 'the input has not been sent to the CLI yet' }
+    writeHandoff(ctx.runDir, {
+      workdir: run.workdir, prompt: run.prompt, goalInput: run.goalInput, goalCleared: run.goalCleared,
+      interrupted: run.interrupted, anchor: run.anchor,
+      // Already ended here: hand over exactly what the engine has not consumed yet. Re-reading from the
+      // anchor could pick up a later turn on the shared session.
+      ...(run.done ? { ended: run.queue.slice() } : {}),
+    })
+    run.handedOff = true
+    return { ok: true }
+  }
+
+  /** Rebuild a handed-off run and continue its reply wait (no input is sent). Null without a handoff. */
+  private resume(ctx: AttemptContext): Run | null {
+    const saved = readHandoff(ctx.runDir)
+    if (!saved || saved.workdir !== ctx.workdir.canonicalPath) return null
+    const run = { ...newRun(saved.workdir, saved.prompt, saved.goalInput), anchor: saved.anchor, goalCleared: saved.goalCleared, interrupted: saved.interrupted, resumed: true }
+    this.runs.set(ctx.executionAttemptId, run)
+    if (saved.ended) {
+      // The turn ended before the handoff: replay what the previous router had not recorded yet.
+      run.queue.push(...saved.ended)
+      run.delivered = true
+      run.done = true
+      removeHandoff(ctx.runDir)
+      return run
+    }
+    this.follow(ctx, run, opts => this.o.manager.resumeAwaitReply(saved.workdir, saved.prompt, saved.anchor, opts),
+      err => ({ type: 'lost', detail: `could not resume the handed-off turn: ${errorText(err)}` }))
+    return run
+  }
+}
+
+function newRun(workdir: string, prompt: string, goalInput: boolean): Run {
+  return {
+    workdir, prompt, anchor: null, notDelivered: false, handedOff: false, resumed: false, text: '', queue: [], wake: null, done: false, delivered: false,
+    interrupted: false, stopError: null, stopCode: null, endReason: null, goalInput, goal: 'none', goalCleared: false,
+    toolSeq: 0, dialogSeq: 0, openTools: [], pending: new Map(), finished: Promise.resolve(),
+  }
+}
+
+/** The turn's end, from how the reply wait ended. */
+function turnEnded(run: Run, reply: string): BackendEvent {
+  // Only a real end of turn is a completion; giving up (session killed by /restart, timeout, idle, dropped dialog) is not.
+  // A /goal task is complete only once its goal is achieved (cleared, interrupted or never set is not).
+  const turnStopped = run.endReason !== null && COMPLETED_REASONS.has(run.endReason)
+  const goalMissed = run.goalInput && run.goal !== 'achieved'
+  const finishedTurn = turnStopped && !goalMissed
+  const outcome = run.interrupted ? 'cancelled' : run.stopError || !finishedTurn ? 'failed' : 'completed'
+  const authFailed = run.stopCode !== null && AUTH_ERROR_CODES.has(run.stopCode)
+  const unfinishedReason = !turnStopped ? `reply wait ended: ${run.endReason ?? 'unknown'}` : `goal ${run.goal}, not achieved`
+  return {
+    type: 'turn.ended', outcome, finalText: reply || null,
+    protocol: {
+      backendFinished: finishedTurn, activeToolCount: 0,
+      stopReason: run.stopError ?? (run.interrupted ? 'interrupted' : finishedTurn ? null : unfinishedReason),
+    },
+    process: { exitCode: null, signal: null, controlledShutdown: run.interrupted },
+    ...(outcome === 'failed' ? { failureCode: authFailed ? 'authentication_invalid' as const : 'execution_failed' as const } : {}),
+    // An auth rejection with no tool call means nothing ran: the request itself was refused.
+    effects: run.toolSeq + run.dialogSeq === 0 && (!run.stopError || authFailed) ? 'none' : 'unknown',
+  }
+}
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
 }

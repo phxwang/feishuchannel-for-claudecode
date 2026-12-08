@@ -11,6 +11,7 @@ import type { PermissionRecord, TaskRecord, TurnRecord } from '../model'
 import { LIMITS } from '../schema/tools'
 import type { NewEvent } from '../store/task-store'
 import { attemptEvent } from './commit'
+import { recordPermissionResult } from './controls'
 import type { Engine } from './engine'
 import { interruptedOutcome, requestFinalize } from './finalize'
 import type { TextStreams } from './text'
@@ -160,6 +161,15 @@ function onPermissionRequested(engine: Engine, taskId: string, rt: Runtime, ev: 
     }))
     return
   }
+  const known = task.permissions.find(p => p.backendRequestId === ev.backendRequestId && p.turnId === rt.turnId && p.state !== 'expired')
+  // First re-raise after a planned restart of a prompt that was open at the handoff (consumed either way):
+  // re-send a decision the client made that was never confirmed as applied. Only once — an identical
+  // prompt later in the turn shares the id (it hashes the menu text) and is never answered for the client.
+  const reraised = known ? engine.unconfirmedAtTakeover.get(taskId)?.delete(known.permissionRequestId) === true : false
+  if (known && reraised && known.decision && (known.state === 'decided' || known.state === 'unresolved_unknown')) {
+    reapplyDecision(engine, taskId, rt, known)
+    return
+  }
   engine.commitForAttempt(taskId, rt.attemptId, (t, a) => {
     if (t.permissions.some(p => p.backendRequestId === ev.backendRequestId && p.turnId === rt.turnId && p.state !== 'expired')) return null
     const rec: PermissionRecord = {
@@ -188,6 +198,27 @@ function onPermissionRequested(engine: Engine, taskId: string, rt: Runtime, ev: 
       })],
     }
   })
+}
+
+/**
+ * The backend shows a prompt again that the client already answered, but
+ * whose answer was never confirmed as applied (e.g. the router restarted
+ * before the keystroke went out). Send the recorded decision again.
+ */
+function reapplyDecision(engine: Engine, taskId: string, rt: Runtime, p: PermissionRecord) {
+  const decision = p.decision!
+  engine.commitForAttempt(taskId, rt.attemptId, t => (p.state === 'decided' ? null : {
+    task: { ...t, permissions: t.permissions.map(x => x.permissionRequestId === p.permissionRequestId ? { ...x, state: 'decided' as const } : x) },
+  }))
+  const task = engine.deps.store.getTask(taskId)
+  const attempt = engine.deps.store.getAttempt(rt.attemptId)
+  if (!task || !attempt) return
+  const backend = engine.backendFor(attempt)
+  const ctx = engine.attemptContext(task, attempt, rt.turnId)
+  void backend.replyPermission(ctx, engine.handleOf(attempt, engine.currentTurn(task)), p.backendRequestId, decision)
+    .catch(() => 'unknown' as const)
+    .then(result => recordPermissionResult(engine, taskId, attempt, p.permissionRequestId, decision, 'reapplied', result))
+    .catch(e => engine.deps.log(`task-service: re-applying permission decision for ${taskId} failed: ${e instanceof Error ? e.message : String(e)}`))
 }
 
 function onTurnEnded(engine: Engine, taskId: string, rt: Runtime, ev: Extract<BackendEvent, { type: 'turn.ended' }>, now: number) {
