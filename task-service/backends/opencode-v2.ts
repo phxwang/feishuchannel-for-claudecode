@@ -24,9 +24,10 @@ import { textPartId, v2Request, V2ProtocolError } from '../../adapters/opencode/
 import { explicitModel } from '../schema/primitives'
 import type {
   AttemptContext, BackendCapabilities, BackendEvent, BackendHandle, LocateResult, NotSent, OpenResult,
-  ReleaseResult, SubmitResult, TaskBackend, TurnProcess,
+  ReleaseResult, SubmitResult, TaskBackend, ToolProfile, TurnProcess,
 } from './backend'
 import { notSent } from './backend'
+import { conformFinalText, outputSchemaInstruction } from './output-schema'
 
 export interface OpenCodeV2TaskBackendOptions {
   baseUrl: string
@@ -44,7 +45,7 @@ export interface OpenCodeV2TaskBackendOptions {
   absentTimeoutMs?: number
   /**
    * Permission rules for a `broker` task session. Default BROKER_RULES: every shell command and every file
-   * change asks, so the MCP client decides. `backend_policy` sessions keep OpenCode's own rules.
+   * change asks, so the MCP client decides.
    */
   brokerRules?: PermissionRule[]
   now?: () => number
@@ -57,11 +58,18 @@ export const BROKER_RULES: PermissionRule[] = [
   { action: 'shell', resource: '*', effect: 'ask' },
   { action: 'edit', resource: '*', effect: 'ask' },
 ]
+/** `backend_policy` (no one to ask): read-only, like codex/exec. Commands and file changes are denied; reads and web search run. */
+export const READ_ONLY_RULES: PermissionRule[] = [
+  { action: 'shell', resource: '*', effect: 'deny' },
+  { action: 'edit', resource: '*', effect: 'deny' },
+]
 const DEFAULT_HEALTH_TTL_MS = 10_000
 // Small pages: tool outputs make items large, and each response is capped at 4 MiB.
 const MAX_PAGES = 200
 const PAGE = 20
 const SUBMIT_ATTEMPTS = 3
+/** OpenCode 2.4.x's built-in web search tool (one call = one search). */
+const WEB_SEARCH_TOOL = 'websearch'
 const NO_PROCESS: TurnProcess = { exitCode: null, signal: null, controlledShutdown: null }
 const TRIGGERS: BackendCapabilities['fallback']['supportedFallbackTriggers'] = [
   { code: 'backend_unavailable', stage: 'before_delivery' },
@@ -72,7 +80,7 @@ const TRIGGERS: BackendCapabilities['fallback']['supportedFallbackTriggers'] = [
 
 type Item = { id: string; type: string; [k: string]: any }
 type Part = { type: string; [k: string]: any }
-interface HealthCache { atMs: number; healthy: boolean; detail: string | null }
+interface HealthCache { atMs: number; healthy: boolean; detail: string | null; webSearch: boolean }
 
 /** What the stored items say about one turn. */
 export interface TurnView {
@@ -116,6 +124,7 @@ export class OpenCodeV2TaskBackend implements TaskBackend {
         orderedFallback: true, supportedFallbackTriggers: TRIGGERS,
         cleanFailureFallback: false, checkpointHandoff: false, sameOwnerResetRecovery: false, nativeGoal: false,
       },
+      toolProfile: toolProfile(fresh.webSearch),
     }
   }
 
@@ -133,7 +142,7 @@ export class OpenCodeV2TaskBackend implements TaskBackend {
       const created = await this.request('/api/session', {
         id, location: { directory },
         ...(model ? { model: { id: model.modelID, providerID: model.providerID } } : {}),
-        ...(ctx.permissionMode === 'broker' ? { permissions: this.o.brokerRules ?? BROKER_RULES } : {}),
+        permissions: ctx.permissionMode === 'broker' ? (this.o.brokerRules ?? BROKER_RULES) : READ_ONLY_RULES,
       }, signal)
       if (created?.data?.id !== id) return notSent('startup_failed', 'OpenCode returned a different session id')
       return { kind: 'opened', handle: { backendSessionId: id, backendTurnId: v2TaskTurnId(ctx.executionAttemptId, ctx.turnId), pid: null, pgid: null, processStartIdentity: null, extra: { directory } } }
@@ -146,7 +155,9 @@ export class OpenCodeV2TaskBackend implements TaskBackend {
   async submit(ctx: AttemptContext, handle: BackendHandle, input: { inputKind: 'text' | 'native_goal'; prompt: string }, signal: AbortSignal): Promise<SubmitResult> {
     if (input.inputKind === 'native_goal') return notSent('capability_unavailable', 'OpenCode has no native goal input', false)
     if (!handle.backendSessionId) return notSent('startup_failed', 'no OpenCode session recorded')
-    const body = { id: handle.backendTurnId, text: input.prompt, delivery: 'steer', resume: true }
+    // No native structured output: the schema rides in the prompt and the answer is checked when the turn ends.
+    const text = ctx.outputSchema ? `${input.prompt}\n\n${outputSchemaInstruction(ctx.outputSchema)}` : input.prompt
+    const body = { id: handle.backendTurnId, text, delivery: 'steer', resume: true }
     let last: unknown
     // Idempotent per id: a re-send after a lost acknowledgement returns the original item, never a second turn.
     for (let attempt = 0; attempt < SUBMIT_ATTEMPTS && !signal.aborted; attempt++) {
@@ -191,7 +202,7 @@ export class OpenCodeV2TaskBackend implements TaskBackend {
         if (this.now() - absentSince >= (this.o.absentTimeoutMs ?? 30_000)) { yield { type: 'lost', detail: 'the prompt is neither queued nor stored in the OpenCode session' }; return }
       } else absentSince = null
       for (const event of state.update(view, permissions)) yield event
-      if (view.end) { yield state.ended(view); return }
+      if (view.end) { yield state.ended(view, ctx.outputSchema); return }
       if (view.foreign) { yield { type: 'lost', detail: 'another client sent input to this task\'s OpenCode session' }; return }
       await sleep(this.o.pollMs ?? 1000, signal)
     }
@@ -299,11 +310,19 @@ export class OpenCodeV2TaskBackend implements TaskBackend {
     try {
       const info = await this.request('/api/info')
       const healthy = !!info && typeof info === 'object' && !Array.isArray(info)
-      this.health = { atMs: this.now(), healthy, detail: healthy ? null : '/api/info did not return a JSON object' }
+      this.health = { atMs: this.now(), healthy, detail: healthy ? null : '/api/info did not return a JSON object', webSearch: healthy && await this.hasSearchProvider() }
     } catch (e) {
-      this.health = { atMs: this.now(), healthy: false, detail: errorText(e) }
+      this.health = { atMs: this.now(), healthy: false, detail: errorText(e), webSearch: false }
     }
     return this.health
+  }
+
+  /** Without a registered provider the `websearch` tool exists but every call is cancelled. */
+  private async hasSearchProvider(): Promise<boolean> {
+    try {
+      const r = await this.request('/api/websearch/provider')
+      return Array.isArray(r?.data) && r.data.length > 0
+    } catch { return false }
   }
 }
 
@@ -343,22 +362,38 @@ class TurnState {
     return out
   }
 
-  ended(view: TurnView): BackendEvent {
+  ended(view: TurnView, outputSchema: Record<string, unknown> | null = null): BackendEvent {
     const end = view.end!
-    const outcome = end.outcome === 'succeeded' ? 'completed' : end.outcome === 'interrupted' ? 'cancelled' : 'failed'
+    let outcome: 'completed' | 'cancelled' | 'failed' = end.outcome === 'succeeded' ? 'completed' : end.outcome === 'interrupted' ? 'cancelled' : 'failed'
     const lastWithText = [...view.assistants].reverse().find(m => textParts(m).some(p => p.text))
-    const finalText = outcome === 'completed' && lastWithText ? textParts(lastWithText).map(p => String(p.text ?? '')).join('') : null
+    let finalText = outcome === 'completed' && lastWithText ? textParts(lastWithText).map(p => String(p.text ?? '')).join('') : null
+    let stopReason = end.error?.message ? String(end.error.message) : String(end.outcome)
+    if (outcome === 'completed' && outputSchema) {
+      const conformed = conformFinalText(finalText, outputSchema)
+      if (conformed.ok) finalText = conformed.text
+      else { outcome = 'failed'; stopReason = `${conformed.detail}; answer began: ${JSON.stringify((finalText ?? '').slice(0, 300))}`; finalText = null }
+    }
     const model = [...view.assistants].reverse().find(m => m.model?.id)?.model
-    const anyTool = view.assistants.some(m => toolParts(m).length)
+    const tools = view.assistants.flatMap(toolParts)
     return {
       type: 'turn.ended', outcome, finalText,
-      protocol: { backendFinished: true, activeToolCount: view.assistants.reduce((n, m) => n + toolParts(m).filter(isRunning).length, 0), stopReason: end.error?.message ? String(end.error.message) : String(end.outcome) },
+      protocol: { backendFinished: true, activeToolCount: tools.filter(isRunning).length, stopReason },
       process: NO_PROCESS,
       ...(outcome === 'failed' ? { failureCode: 'execution_failed' as const } : {}),
-      effects: outcome === 'completed' && !anyTool ? 'none' : 'unknown',
-      observations: { effectiveModel: model ? `${model.providerID}/${model.id}` : null, webSearchCount: null },
+      effects: outcome === 'completed' && !tools.length ? 'none' : 'unknown',
+      observations: {
+        effectiveModel: model ? `${model.providerID}/${model.id}` : null,
+        // Searches that returned results; cancelled or failed calls retrieved nothing.
+        webSearchCount: tools.filter(p => p.name === WEB_SEARCH_TOOL && p.state?.status === 'completed').length,
+      },
     }
   }
+}
+
+function toolProfile(webSearch: boolean): ToolProfile {
+  // No OS sandbox, but session rules: backend_policy denies every command and file change (READ_ONLY_RULES);
+  // broker asks the MCP client before each one.
+  return { webSearch, sandbox: 'read-only', hostUserTools: true, outputSchema: true, reportsEffectiveModel: true }
 }
 
 function textParts(message: Item): Part[] { return (message.content ?? []).filter((p: Part) => p?.type === 'text') }

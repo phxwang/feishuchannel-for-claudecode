@@ -64,6 +64,17 @@ case "$SC" in
     echo '{"type":"error","message":"Reconnecting... 1/5 (unexpected status 401 Unauthorized: Incorrect API key provided: sk-inval****0000., url: https://api.openai.com/v1/responses, auth error: 401, auth error code: invalid_api_key)"}'
     echo '{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Incorrect API key provided: sk-inval****0000., url: https://api.openai.com/v1/responses, auth error: 401, auth error code: invalid_api_key"}}'
     exit 1 ;;
+  usage_limit)
+    # Message text from codex-cli 0.169.1 (UsageLimitReached), shape as auth_expired.
+    echo '{"type":"error","message":"You'"'"'ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at 3:05 PM."}'
+    echo '{"type":"turn.failed","error":{"message":"You'"'"'ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at 3:05 PM."}}'
+    exit 1 ;;
+  tool_then_usage_limit)
+    # A user MCP tool ran, then the usage limit ran out mid-turn.
+    echo '{"type":"item.started","item":{"id":"t1","type":"mcp_tool_call","server":"crm","tool":"update","status":"in_progress"}}'
+    echo '{"type":"item.completed","item":{"id":"t1","type":"mcp_tool_call","server":"crm","tool":"update","status":"completed"}}'
+    echo '{"type":"turn.failed","error":{"message":"You'"'"'ve hit your usage limit. Try again later."}}'
+    exit 1 ;;
   auth_crash)
     # Auth error event, then the process dies before any turn end.
     echo '{"type":"error","message":"Your access token could not be refreshed. Please log out and sign in again."}'

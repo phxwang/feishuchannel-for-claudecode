@@ -29,6 +29,11 @@ export class CodexExecEventMapper {
     return [...this.tools.values()].filter(s => s === 'started').length
   }
 
+  /** Tool items (commands, MCP calls, searches) seen in this turn. */
+  get toolCount(): number {
+    return this.tools.size
+  }
+
   map(raw: string): BackendEvent[] {
     const text = raw.trim()
     if (!text) return []
@@ -93,13 +98,24 @@ const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /\bunexpected status 401\b/i,
 ]
 
+/** Plan or credit exhaustion, from codex-cli 0.169.1's UsageLimitReached / QuotaExceeded texts. */
+const QUOTA_PATTERNS: readonly RegExp[] = [
+  /\bhit your usage limit\b/i,
+  /\bQuota exceeded\. Check your plan and billing details\b/i,
+]
+/** Codex retries 429s itself; only its final give-up counts (a "Reconnecting... (429)" line may still recover). */
+const RATE_LIMIT_PATTERNS: readonly RegExp[] = [/\bexceeded retry limit, last status: 429\b/i]
+
 /**
  * Failure code for a codex turn that did not complete. Only codex's own error
  * message (turn.failed or the last `error` event) is classified, never stderr:
  * stderr also carries unrelated 401s, e.g. from MCP transports.
  */
-export function failureCodeOf(message: string | null): 'authentication_invalid' | 'execution_failed' {
-  if (message && AUTH_FAILURE_PATTERNS.some(p => p.test(message))) return 'authentication_invalid'
+export function failureCodeOf(message: string | null): 'authentication_invalid' | 'quota_exhausted' | 'rate_limited' | 'execution_failed' {
+  if (!message) return 'execution_failed'
+  if (AUTH_FAILURE_PATTERNS.some(p => p.test(message))) return 'authentication_invalid'
+  if (QUOTA_PATTERNS.some(p => p.test(message))) return 'quota_exhausted'
+  if (RATE_LIMIT_PATTERNS.some(p => p.test(message))) return 'rate_limited'
   return 'execution_failed'
 }
 

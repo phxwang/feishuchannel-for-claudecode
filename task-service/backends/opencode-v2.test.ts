@@ -3,7 +3,7 @@ import { OpenCodeV2TaskBackend, v2TaskSessionId, v2TaskTurnId } from './opencode
 import type { AttemptContext, BackendEvent, BackendHandle } from './backend'
 
 /** A fake `opencode serve` 2.4.x with the shapes observed on 2.4.5 (session create/prompt idempotent per id). */
-function server(opts: { promptFailures?: number; promptStatus?: number; promptStatusAfterFailures?: number; promptHtml?: boolean; createStatus?: number; html?: boolean } = {}) {
+function server(opts: { promptFailures?: number; promptStatus?: number; promptStatusAfterFailures?: number; promptHtml?: boolean; createStatus?: number; html?: boolean; searchProviders?: string[] } = {}) {
   const sessions = new Map<string, { inbox: any[]; items: any[]; active: boolean; permissions: any[]; body: any }>()
   const calls: { method: string; path: string; body: any }[] = []
   let promptFailures = opts.promptFailures ?? 0
@@ -13,6 +13,7 @@ function server(opts: { promptFailures?: number; promptStatus?: number; promptSt
     calls.push({ method, path, body })
     if (opts.html) return new Response('<!doctype html>', { status: 200, headers: { 'content-type': 'text/html' } })
     if (path === '/api/info') return Response.json({ version: '2.4.5' })
+    if (path === '/api/websearch/provider') return Response.json({ location: {}, data: (opts.searchProviders ?? []).map(id => ({ id, name: id })) })
     if (path === '/api/session/active') return Response.json({ data: Object.fromEntries([...sessions].filter(([, s]) => s.active).map(([id]) => [id, { type: 'running' }])) })
     if (path === '/api/session' && method === 'POST') {
       if (opts.createStatus) return Response.json({ message: 'no' }, { status: opts.createStatus })
@@ -81,6 +82,54 @@ async function collect(b: OpenCodeV2TaskBackend, h: BackendHandle, driver: () =>
 const tick = () => new Promise(r => setTimeout(r, 20))
 
 describe('OpenCodeV2TaskBackend (OpenCode 2.4.x)', () => {
+  test('declares a tool profile: router-checked outputSchema, reported model, web search only with a provider', async () => {
+    const none = await backend(server()).capabilities()
+    expect(none.toolProfile).toEqual({ webSearch: false, sandbox: 'read-only', hostUserTools: true, outputSchema: true, reportsEffectiveModel: true })
+    expect((await backend(server({ searchProviders: ['exa'] })).capabilities()).toolProfile?.webSearch).toBe(true)
+  })
+
+  describe('outputSchema (checked by the router: OpenCode has no structured output)', () => {
+    const schema = { type: 'object', additionalProperties: false, required: ['answer'], properties: { answer: { type: 'string' } } }
+    const run = async (reply: string) => {
+      const c = ctx({ outputSchema: schema }), f = server(), b = backend(f), h = await openSubmit(b, c), sid = h.backendSessionId!
+      const events = await collect(b, h, () => { f.deliver(sid, h.backendTurnId); f.part(sid, 'msg_a1', { type: 'text', text: reply }); f.end(sid) }, c)
+      return { f, end: events.at(-1) as any }
+    }
+
+    test('the schema rides in the prompt', async () => {
+      const { f } = await run('{"answer":"x"}')
+      const text = f.calls.find(c => c.path.endsWith('/prompt'))!.body.text
+      expect(text.startsWith('do it\n\n')).toBe(true)
+      expect(text).toContain(JSON.stringify(schema))
+    })
+
+    test('a matching answer completes as compact JSON (a ```json fence is tolerated)', async () => {
+      expect((await run('```json\n{ "answer": "x" }\n```')).end).toMatchObject({ type: 'turn.ended', outcome: 'completed', finalText: '{"answer":"x"}' })
+    })
+
+    test('a non-matching answer fails the turn cleanly instead of reaching the client', async () => {
+      const { end } = await run('{"answer": 3}')
+      expect(end).toMatchObject({ type: 'turn.ended', outcome: 'failed', finalText: null, failureCode: 'execution_failed', effects: 'unknown' })
+      expect(end.protocol.stopReason).toContain('/answer')
+      const prose = (await run('Sure! The answer is x.')).end.protocol.stopReason
+      expect(prose).toContain('not JSON')
+      expect(prose).toContain('Sure! The answer is x.')   // kept for diagnosis
+    })
+  })
+
+  test('webSearchCount counts the websearch calls that returned, not cancelled ones', async () => {
+    const f = server(), b = backend(f), h = await openSubmit(b), sid = h.backendSessionId!
+    const events = await collect(b, h, () => {
+      f.deliver(sid, h.backendTurnId)
+      f.part(sid, 'msg_a1', { type: 'tool', id: 'c1', name: 'websearch', state: { status: 'completed', content: [] } })
+      f.part(sid, 'msg_a1', { type: 'tool', id: 'c2', name: 'websearch', state: { status: 'error', error: { message: 'Web search cancelled' } } })
+      f.part(sid, 'msg_a1', { type: 'tool', id: 'c3', name: 'websearch', state: { status: 'completed', content: [] } })
+      f.part(sid, 'msg_a1', { type: 'tool', id: 'c4', name: 'read', state: { status: 'completed', content: [] } })
+      f.part(sid, 'msg_a1', { type: 'text', text: 'done' }); f.end(sid)
+    })
+    expect((events.at(-1) as any).observations).toEqual({ effectiveModel: 'deepseek/deepseek-flash', webSearchCount: 2 })
+  })
+
   test('open creates one deterministic session per attempt with the candidate model, retry-safe', async () => {
     const f = server(), b = backend(f)
     const h = await openSubmit(b)
@@ -94,10 +143,10 @@ describe('OpenCodeV2TaskBackend (OpenCode 2.4.x)', () => {
     expect(f.sessions.size).toBe(1)
   })
 
-  test('broker sessions ask for every command and file change; backend_policy keeps OpenCode\'s own rules', async () => {
+  test('backend_policy sessions are read-only: every command and file change is denied', async () => {
     const f = server()
     await backend(f).open(ctx({ executionAttemptId: 'xatt_policy', permissionMode: 'backend_policy' }), new AbortController().signal)
-    expect(f.calls.find(c => c.path === '/api/session')!.body.permissions).toBeUndefined()
+    expect(f.calls.find(c => c.path === '/api/session')!.body.permissions).toEqual([{ action: 'shell', resource: '*', effect: 'deny' }, { action: 'edit', resource: '*', effect: 'deny' }])
   })
 
   test('open rejections map to not_sent codes', async () => {
@@ -258,7 +307,8 @@ describe('OpenCodeV2TaskBackend (OpenCode 2.4.x)', () => {
       const seen: string[] = []
       const f = server(); const wrapped = (async (u: any, i: any = {}) => { seen.push(i.headers?.Authorization ?? ''); return f.fetchImpl(u, i) }) as typeof fetch
       await new OpenCodeV2TaskBackend({ baseUrl: 'http://oc.test', requestTimeoutMs: 1000, passwordEnv: 'OC_V2_TASK_PW', fetchImpl: wrapped }).capabilities()
-      expect(seen).toEqual([`Basic ${Buffer.from('opencode:pw').toString('base64')}`])
+      expect(seen.length).toBeGreaterThan(0)
+      expect(new Set(seen)).toEqual(new Set([`Basic ${Buffer.from('opencode:pw').toString('base64')}`]))
     } finally { delete process.env.OC_V2_TASK_PW }
   })
 })

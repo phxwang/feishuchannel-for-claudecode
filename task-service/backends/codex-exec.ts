@@ -54,9 +54,11 @@ const TRIGGERS: BackendCapabilities['fallback']['supportedFallbackTriggers'] = [
   { code: 'backend_unavailable', stage: 'before_delivery' },
   { code: 'authentication_invalid', stage: 'before_delivery' },
   { code: 'startup_failed', stage: 'before_delivery' },
-  // An expired or rejected login is only discovered after the prompt is sent.
-  // Safe to hand over: a read-only exec run never has effects outside its scratch dir.
+  // An expired or rejected login, a spent usage limit, or a 429 codex stopped retrying is only discovered
+  // after the prompt is sent. Safe to hand over: a read-only exec run never has effects outside its scratch dir.
   { code: 'authentication_invalid', stage: 'clean_failure' },
+  { code: 'quota_exhausted', stage: 'clean_failure' },
+  { code: 'rate_limited', stage: 'clean_failure' },
 ]
 
 interface LiveProcess { exit: TurnProcess | null }
@@ -221,8 +223,9 @@ export class CodexExecBackend implements TaskBackend {
       protocol: { backendFinished: mapper.terminal !== null, activeToolCount: mapper.activeToolCount, stopReason },
       process: proc,
       ...(completed ? {} : { failureCode: failureCodeOf(codexMessage) }),
-      // Read-only sandbox and no user tools: a run cannot write outside its own scratch dirs.
-      effects: 'none',
+      // Read-only sandbox and no user tools: a run cannot write outside its own scratch dirs. With the user's
+      // MCP servers loaded, any tool call may have had effects (a quota failure can come mid-turn).
+      effects: this.opts.ignoreUserConfig || mapper.toolCount === 0 ? 'none' : 'unknown',
       observations,
     }
   }

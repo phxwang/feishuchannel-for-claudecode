@@ -11,13 +11,13 @@ import { buildExecArgs, execEnv } from './codex-exec-process'
 const dirs: string[] = []
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }) })
 
-function setup(scenario: string) {
+function setup(scenario: string, ignoreUserConfig = true) {
   const root = mkdtempSync(join(tmpdir(), 'codex-exec-'))
   dirs.push(root)
   const { bin, codexHome } = installFakeCodex(root, scenario)
   const runDir = join(root, 'run')
   mkdirSync(runDir, { mode: 0o700 })
-  const backend = new CodexExecBackend({ bin, codexHome, search: true, ignoreUserConfig: true, pollMs: 20 })
+  const backend = new CodexExecBackend({ bin, codexHome, search: true, ignoreUserConfig, pollMs: 20 })
   const ctx: AttemptContext = {
     taskId: 'task_1', executionAttemptId: 'att_1', executionId: 'exe_1', turnId: 'turn_1',
     candidate: { kind: 'codex', mode: 'exec', model: 'gpt-6.2-sol', variant: null },
@@ -27,8 +27,8 @@ function setup(scenario: string) {
   return { root, codexHome, runDir, backend, ctx }
 }
 
-async function run(scenario: string, opts: { stopAfter?: (e: BackendEvent) => boolean } = {}) {
-  const s = setup(scenario)
+async function run(scenario: string, opts: { stopAfter?: (e: BackendEvent) => boolean; ignoreUserConfig?: boolean } = {}) {
+  const s = setup(scenario, opts.ignoreUserConfig ?? true)
   const signal = new AbortController().signal
   expect(await s.backend.preflight(s.ctx, signal)).toEqual({ kind: 'ok' })
   const opened = await s.backend.open(s.ctx, signal)
@@ -111,12 +111,24 @@ describe('CodexExecBackend', () => {
     })
   })
 
-  test('capabilities allow clean-failure fallback on authentication_invalid only', async () => {
+  test('capabilities allow clean-failure fallback on a login, quota or rate-limit failure only', async () => {
     const { backend } = setup('complete')
     const { fallback } = await backend.capabilities()
     expect(fallback.cleanFailureFallback).toBe(true)
-    expect(fallback.supportedFallbackTriggers).toContainEqual({ code: 'authentication_invalid', stage: 'clean_failure' })
-    expect(fallback.supportedFallbackTriggers.filter(t => t.stage === 'clean_failure')).toHaveLength(1)
+    expect(fallback.supportedFallbackTriggers.filter(t => t.stage === 'clean_failure').map(t => t.code).sort())
+      .toEqual(['authentication_invalid', 'quota_exhausted', 'rate_limited'])
+  })
+
+  test('a spent usage limit fails as quota_exhausted with no effects', async () => {
+    const r = await run('usage_limit')
+    expect(r.events.find(e => e.type === 'turn.ended')).toMatchObject({ outcome: 'failed', failureCode: 'quota_exhausted', effects: 'none' })
+  })
+
+  test('with the user\'s MCP tools loaded, a quota failure after a tool call has unknown effects (blocks clean fallback)', async () => {
+    const loaded = await run('tool_then_usage_limit', { ignoreUserConfig: false })
+    expect(loaded.events.find(e => e.type === 'turn.ended')).toMatchObject({ failureCode: 'quota_exhausted', effects: 'unknown' })
+    const isolated = await run('tool_then_usage_limit')
+    expect(isolated.events.find(e => e.type === 'turn.ended')).toMatchObject({ failureCode: 'quota_exhausted', effects: 'none' })
   })
 
   test('an expired ChatGPT login fails as authentication_invalid', async () => {

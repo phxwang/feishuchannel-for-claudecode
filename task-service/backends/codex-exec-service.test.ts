@@ -10,6 +10,8 @@ import { installFakeCodex } from './codex-exec-fixture'
 
 const SCHEMA = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false }
 
+const READ_ONLY_FAKE = { webSearch: false, sandbox: 'read-only', hostUserTools: false, outputSchema: true, reportsEffectiveModel: false } as const
+
 let h: Harness | undefined
 afterEach(() => { h?.service.stop(); h = undefined })
 
@@ -103,6 +105,7 @@ describe('codex/exec task lifecycle', () => {
   test('an expired codex login falls back to the next candidate after authorization', async () => {
     const { h } = execHarness('auth_expired')
     h.fake.script('fake-a', { events: [ended('{"answer":"from fallback"}')] })
+    h.fake.toolProfile = READ_ONLY_FAKE
     const codex = { kind: 'codex', mode: 'exec', model: 'gpt-6.2-sol', variant: null }
     const base = execArgs(h, { noSchema: true })
     const args = {
@@ -131,6 +134,44 @@ describe('codex/exec task lifecycle', () => {
     const result = await h.data('router_task_result', { taskId: task.taskId })
     expect(result.executionAttempts.map((a: any) => a.outcome)).toEqual(['failed', 'completed'])
     expect(result.turns.at(-1).finalText).toBe('{"answer":"from fallback"}')
+  })
+
+  test('a spent codex usage limit falls back on a quota_exhausted rule', async () => {
+    const { h } = execHarness('usage_limit')
+    h.fake.script('fake-a', { events: [ended('{"answer":"from fallback"}')] })
+    h.fake.toolProfile = READ_ONLY_FAKE
+    const base = execArgs(h, { noSchema: true })
+    const args = {
+      ...base,
+      policy: {
+        ...base.policy,
+        fallback: {
+          ...base.policy.fallback, enabled: true, maxSwitches: 1,
+          candidates: [{ kind: 'codex', mode: 'exec', model: 'gpt-6.2-sol', variant: null }, { kind: 'fake', mode: 'exec', model: 'fake-a', variant: null }],
+          triggerOn: [{ code: 'quota_exhausted', stage: 'clean_failure' }, { code: 'rate_limited', stage: 'clean_failure' }],
+        },
+      },
+    }
+    const task = await start(h, args)
+    const w = await waitPhase(h, task.taskId, 'WAITING_AUTHORIZATION', 5000)
+    expect(w.pendingAuthorization).toMatchObject({ action: 'fallback_dispatch', candidateIndex: 1, triggerCode: 'quota_exhausted' })
+  })
+
+  test('a fallback weaker than the read-only primary is refused at prepare', async () => {
+    const { h } = execHarness('complete')
+    const base = execArgs(h, { noSchema: true })
+    const args = { ...base, policy: { ...base.policy, fallback: { ...base.policy.fallback, enabled: true, maxSwitches: 1,
+      candidates: [{ kind: 'codex', mode: 'exec', model: 'gpt-6.2-sol', variant: null }, { kind: 'fake', mode: 'exec', model: 'fake-a', variant: null }],
+      triggerOn: [{ code: 'quota_exhausted', stage: 'clean_failure' }] } } }
+    const r = await h.call('router_task_prepare', args)
+    expect(r.error).toMatchObject({ code: 'UNSUPPORTED_CAPABILITY', details: { candidateIndex: 1, sandbox: 'none', primarySandbox: 'read-only' } })
+  })
+
+  test('an outputSchema the router cannot compile is refused at prepare', async () => {
+    const { h } = execHarness('complete')
+    const args = execArgs(h)
+    const r = await h.call('router_task_prepare', { ...args, assignment: { ...args.assignment, outputSchema: { type: 'object', properties: { a: { type: 'no-such-type' } } } } })
+    expect(r.error?.code).toBe('INVALID_REQUEST')
   })
 
   test('without an authentication_invalid rule the expired login fails the turn and asks for nothing', async () => {
