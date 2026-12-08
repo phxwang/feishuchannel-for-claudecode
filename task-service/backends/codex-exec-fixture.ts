@@ -53,6 +53,35 @@ case "$SC" in
   nonewline)
     printf '%s' '{"type":"turn.completed"}'
     exit 0 ;;
+  auth_expired)
+    # Recorded from codex-cli 0.169.1 with an expired ChatGPT login.
+    echo 'ERROR codex_login::auth::manager: Failed to refresh token: Your access token could not be refreshed. Please log out and sign in again.' >&2
+    echo '{"type":"error","message":"Your access token could not be refreshed. Please log out and sign in again."}'
+    echo '{"type":"turn.failed","error":{"message":"Your access token could not be refreshed. Please log out and sign in again."}}'
+    exit 1 ;;
+  auth_401)
+    # Recorded from codex-cli 0.169.1 with a rejected API key (ids shortened).
+    echo '{"type":"error","message":"Reconnecting... 1/5 (unexpected status 401 Unauthorized: Incorrect API key provided: sk-inval****0000., url: https://api.openai.com/v1/responses, auth error: 401, auth error code: invalid_api_key)"}'
+    echo '{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Incorrect API key provided: sk-inval****0000., url: https://api.openai.com/v1/responses, auth error: 401, auth error code: invalid_api_key"}}'
+    exit 1 ;;
+  auth_crash)
+    # Auth error event, then the process dies before any turn end.
+    echo '{"type":"error","message":"Your access token could not be refreshed. Please log out and sign in again."}'
+    exit 1 ;;
+  reconnect401_then_fail)
+    # A transient 401 that codex recovered from, then an unrelated failure.
+    echo '{"type":"error","message":"Reconnecting... 1/5 (unexpected status 401 Unauthorized: transient)"}'
+    echo '{"type":"turn.failed","error":{"message":"model is not supported"}}'
+    exit 1 ;;
+  reconnect401_then_crash)
+    # A transient 401, then progress, then the process dies without a turn end.
+    echo '{"type":"error","message":"Reconnecting... 1/5 (unexpected status 401 Unauthorized: transient)"}'
+    echo '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"partial"}}'
+    exit 3 ;;
+  mcp401_crash)
+    # A 401 from an MCP transport on stderr is not a codex login failure.
+    echo 'ERROR rmcp::transport::worker: worker quit with fatal: UnexpectedServerResponse("HTTP 401: invalid_issuer")' >&2
+    exit 3 ;;
 esac
 `
 

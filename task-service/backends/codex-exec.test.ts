@@ -111,6 +111,47 @@ describe('CodexExecBackend', () => {
     })
   })
 
+  test('capabilities allow clean-failure fallback on authentication_invalid only', async () => {
+    const { backend } = setup('complete')
+    const { fallback } = await backend.capabilities()
+    expect(fallback.cleanFailureFallback).toBe(true)
+    expect(fallback.supportedFallbackTriggers).toContainEqual({ code: 'authentication_invalid', stage: 'clean_failure' })
+    expect(fallback.supportedFallbackTriggers.filter(t => t.stage === 'clean_failure')).toHaveLength(1)
+  })
+
+  test('an expired ChatGPT login fails as authentication_invalid', async () => {
+    const r = await run('auth_expired')
+    expect(r.events.find(e => e.type === 'turn.ended')).toMatchObject({
+      outcome: 'failed', failureCode: 'authentication_invalid', effects: 'none',
+      protocol: { stopReason: 'Your access token could not be refreshed. Please log out and sign in again.' },
+    })
+  })
+
+  test('a rejected API key (401) fails as authentication_invalid', async () => {
+    const r = await run('auth_401')
+    expect(r.events.find(e => e.type === 'turn.ended')).toMatchObject({ outcome: 'failed', failureCode: 'authentication_invalid' })
+  })
+
+  test('a login error followed by a crash (no turn end) is still authentication_invalid', async () => {
+    const r = await run('auth_crash')
+    expect(r.events.find(e => e.type === 'turn.ended')).toMatchObject({ outcome: 'failed', failureCode: 'authentication_invalid' })
+  })
+
+  test('a transient 401 reconnect does not override a later non-auth turn.failed', async () => {
+    const r = await run('reconnect401_then_fail')
+    expect(r.events.find(e => e.type === 'turn.ended')).toMatchObject({ outcome: 'failed', failureCode: 'execution_failed', protocol: { stopReason: 'model is not supported' } })
+  })
+
+  test('a 401 codex recovered from (progress followed) does not explain a later crash', async () => {
+    const r = await run('reconnect401_then_crash')
+    expect(r.events.find(e => e.type === 'turn.ended')).toMatchObject({ outcome: 'failed', failureCode: 'execution_failed', process: { exitCode: 3 } })
+  })
+
+  test('a 401 that appears only on stderr (e.g. an MCP transport) is not a login failure', async () => {
+    const r = await run('mcp401_crash')
+    expect(r.events.find(e => e.type === 'turn.ended')).toMatchObject({ outcome: 'failed', failureCode: 'execution_failed' })
+  })
+
   test('a process that exits without a turn end fails with its exit code', async () => {
     const r = await run('crash')
     expect(r.events.find(e => e.type === 'turn.ended')).toMatchObject({

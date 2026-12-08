@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { CodexExecEventMapper, findRollout, readEffectiveModel } from './codex-exec-events'
+import { CodexExecEventMapper, failureCodeOf, findRollout, readEffectiveModel } from './codex-exec-events'
 
 const line = (o: unknown) => JSON.stringify(o)
 
@@ -62,6 +62,22 @@ describe('CodexExecEventMapper', () => {
     m.map(line({ type: 'turn.completed' }))
     m.map(line({ type: 'turn.failed', error: { message: 'late' } }))
     expect(m.terminal).toEqual({ kind: 'completed' })
+  })
+})
+
+describe('failureCodeOf', () => {
+  test('codex login failures are authentication_invalid (messages recorded from codex-cli 0.169.1)', () => {
+    expect(failureCodeOf('Your access token could not be refreshed. Please log out and sign in again.')).toBe('authentication_invalid')
+    expect(failureCodeOf('Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.')).toBe('authentication_invalid')
+    expect(failureCodeOf('unexpected status 401 Unauthorized: Incorrect API key provided: sk-x. url: https://api.openai.com/v1/responses, auth error: 401, auth error code: invalid_api_key')).toBe('authentication_invalid')
+    expect(failureCodeOf('Reconnecting... 5/5 (unexpected status 401 Unauthorized: token expired)')).toBe('authentication_invalid')
+  })
+
+  test('anything else, or no message, is execution_failed', () => {
+    expect(failureCodeOf('model is not supported')).toBe('execution_failed')
+    expect(failureCodeOf('unexpected status 500 Internal Server Error')).toBe('execution_failed')
+    expect(failureCodeOf('the answer mentions 401 Unauthorized as an HTTP status')).toBe('execution_failed')
+    expect(failureCodeOf(null)).toBe('execution_failed')
   })
 })
 

@@ -38,9 +38,10 @@ export class CodexExecEventMapper {
       case 'thread.started':
         if (typeof ev.thread_id === 'string') this.threadId = ev.thread_id
         return []
-      case 'item.started': return this.item(ev.item, 'started')
+      // Progress after an error means codex recovered from it: it no longer explains a later exit.
+      case 'item.started': this.lastError = null; return this.item(ev.item, 'started')
       case 'item.updated': return []
-      case 'item.completed': return this.item(ev.item, 'completed')
+      case 'item.completed': this.lastError = null; return this.item(ev.item, 'completed')
       case 'turn.completed':
         this.terminal ??= { kind: 'completed' }
         return []
@@ -80,6 +81,26 @@ function itemFailed(item: ExecItem): boolean {
 function toolName(item: ExecItem): string {
   if (item.type === 'mcp_tool_call' && typeof item.server === 'string' && typeof item.tool === 'string') return `${item.server}.${item.tool}`
   return String(item.type)
+}
+
+/**
+ * Codex's own wording for a login that no longer works, recorded from
+ * codex-cli 0.169.1: an expired/revoked ChatGPT refresh token, and an HTTP 401
+ * from the Responses API (rejected API key or access token).
+ */
+const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
+  /\baccess token could not be refreshed\b/i,
+  /\bunexpected status 401\b/i,
+]
+
+/**
+ * Failure code for a codex turn that did not complete. Only codex's own error
+ * message (turn.failed or the last `error` event) is classified, never stderr:
+ * stderr also carries unrelated 401s, e.g. from MCP transports.
+ */
+export function failureCodeOf(message: string | null): 'authentication_invalid' | 'execution_failed' {
+  if (message && AUTH_FAILURE_PATTERNS.some(p => p.test(message))) return 'authentication_invalid'
+  return 'execution_failed'
 }
 
 function messageOf(v: unknown, fallback: string): string {

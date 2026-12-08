@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { ManualClock } from '../time'
 import { fire } from '../core/timers'
-import { authorization, makeHarness, prepareArgs, tempRoot, waitPhase, type Harness } from '../test-helpers'
+import { authorization, ended, makeHarness, prepareArgs, tempRoot, waitPhase, type Harness } from '../test-helpers'
 import { CodexExecBackend } from './codex-exec'
 import { installFakeCodex } from './codex-exec-fixture'
 
@@ -98,6 +98,49 @@ describe('codex/exec task lifecycle', () => {
     const args = execArgs(h)
     const r = await h.call('router_task_prepare', { ...args, assignment: { ...args.assignment, outputSchema: { type: 'string' } } })
     expect(r.error?.code).toBe('INVALID_REQUEST')
+  })
+
+  test('an expired codex login falls back to the next candidate after authorization', async () => {
+    const { h } = execHarness('auth_expired')
+    h.fake.script('fake-a', { events: [ended('{"answer":"from fallback"}')] })
+    const codex = { kind: 'codex', mode: 'exec', model: 'gpt-6.2-sol', variant: null }
+    const base = execArgs(h, { noSchema: true })
+    const args = {
+      ...base,
+      policy: {
+        ...base.policy,
+        fallback: {
+          ...base.policy.fallback, enabled: true, maxSwitches: 1,
+          candidates: [codex, { kind: 'fake', mode: 'exec', model: 'fake-a', variant: null }],
+          triggerOn: [{ code: 'authentication_invalid', stage: 'clean_failure' }],
+        },
+      },
+    }
+    const task = await start(h, args)
+    const w = await waitPhase(h, task.taskId, 'WAITING_AUTHORIZATION', 5000)
+    expect(w.pendingAuthorization).toMatchObject({ action: 'fallback_dispatch', candidateIndex: 1, triggerCode: 'authentication_invalid' })
+
+    const auth = { ...authorization(args as any, h.clock), transitionSha256: w.pendingAuthorization!.transitionSha256 }
+    const ok = await h.call('router_task_authorize', {
+      taskId: task.taskId, idempotencyKey: 'az1', expectedControlVersion: w.controlVersion, expectedOwner: null,
+      transitionRequestId: w.pendingAuthorization!.transitionRequestId, decision: 'allow', authorization: auth,
+    })
+    expect(ok.ok).toBe(true)
+    const q = await waitPhase(h, task.taskId, 'QUIESCENT', 5000)
+    expect(q.selectedCandidateIndex).toBe(1)
+    const result = await h.data('router_task_result', { taskId: task.taskId })
+    expect(result.executionAttempts.map((a: any) => a.outcome)).toEqual(['failed', 'completed'])
+    expect(result.turns.at(-1).finalText).toBe('{"answer":"from fallback"}')
+  })
+
+  test('without an authentication_invalid rule the expired login fails the turn and asks for nothing', async () => {
+    const { h } = execHarness('auth_expired')
+    const task = await start(h, execArgs(h))
+    const q = await waitPhase(h, task.taskId, 'QUIESCENT', 5000)
+    expect(q.pendingAuthorization).toBeNull()
+    expect(q.fallbackState).toBe('idle')
+    const result = await h.data('router_task_result', { taskId: task.taskId })
+    expect(result.executionAttempts.map((a: any) => a.outcome)).toEqual(['failed'])
   })
 
   test('broker permission mode is refused (exec has no interactive approvals)', async () => {
