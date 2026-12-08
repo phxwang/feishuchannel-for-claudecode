@@ -1,13 +1,12 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
-import { mkdtempSync, realpathSync } from 'fs'
+import { existsSync, mkdtempSync, realpathSync } from 'fs'
 import { join } from 'path'
 import { TmuxCliManager, type SendAndAwaitReplyOptions, type WaitEndReason } from '../../tmux/manager'
 import type { GoalState } from '../../tmux/goal'
-import { claudeProfile } from '../../tmux/profiles/claude'
-import type { TmuxCliProfile } from '../../tmux/profile'
 import type { Dialog } from '../../tmux/dialog'
 import type { AttemptContext, BackendEvent } from './backend'
 import { SharedTmuxBackend } from './tmux-shared'
+import { fakeClaudeManager as fakeClaudeManagerIn } from './tmux-test-fixture'
 import { authorization, makeHarness, prepareArgs, tempRoot, waitPhase } from '../test-helpers'
 
 setDefaultTimeout(30_000)
@@ -274,6 +273,91 @@ describe('SharedTmuxBackend (stub manager)', () => {
     expect(escapes).toEqual(['/w'])
   })
 
+  describe('planned restart handoff', () => {
+    const anchor = { sessionId: 's', transcriptPath: '/t.jsonl', startOffset: 10, signalPath: '/t.stop', baselineStopMs: 1, beforeSendMs: 2 }
+    const runDir = () => mkdtempSync('/tmp/rtask-hounit-')
+
+    test('refused until the input is about to be pasted, and after a proven not-sent', async () => {
+      let paste!: () => void
+      const { manager } = stubManager(opts => new Promise(r => { paste = () => { opts.onAnchor?.(anchor); r('x') } }))
+      const b = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
+      const c = ctx({ executionAttemptId: 'xatt_ho_early', runDir: runDir() })
+      expect(await b.prepareHandoff(c)).toMatchObject({ ok: false, detail: expect.stringContaining('not following') })
+      await b.submit(c, (await b.open(c) as any).handle, { inputKind: 'text', prompt: 'hi' })
+      expect(await b.prepareHandoff(c)).toMatchObject({ ok: false, detail: expect.stringContaining('not been sent') })
+      paste()
+
+      const failing = new SharedTmuxBackend({ kind: 'claude', manager: stubManager(async opts => { opts.onAnchor?.(anchor); throw new Error('paste failed') }).manager, spawnFor: () => ({}), available: ok })
+      const c2 = ctx({ executionAttemptId: 'xatt_ho_notsent', runDir: runDir() })
+      await failing.submit(c2, (await failing.open(c2) as any).handle, { inputKind: 'text', prompt: 'hi' })
+      await new Promise(r => setTimeout(r, 10))  // the wait rejected; its not-sent event is still queued for observe()
+      expect(await failing.prepareHandoff(c2)).toMatchObject({ ok: false, detail: expect.stringContaining('never reached') })
+    })
+
+    test('once handed off, this process neither answers menus nor removes the record when its wait ends', async () => {
+      let showMenu!: () => Promise<number>
+      let finish!: () => void
+      const { manager } = stubManager(opts => new Promise(r => {
+        opts.onAnchor?.(anchor)
+        showMenu = () => opts.onDialog!(menu)
+        finish = () => { opts.onWaitEnded?.('stop'); r('done') }
+      }))
+      const b = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
+      const c = ctx({ executionAttemptId: 'xatt_ho_inert', runDir: runDir(), permissionMode: 'backend_policy' })
+      await b.submit(c, (await b.open(c) as any).handle, { inputKind: 'text', prompt: 'hi' })
+      expect(await b.prepareHandoff(c)).toEqual({ ok: true })
+      const answered = await Promise.race([showMenu(), new Promise(r => setTimeout(() => r('unanswered'), 100))])
+      expect(answered).toBe('unanswered')
+      // A menu that was already waiting on a client answer is not answered from here either.
+      expect(await b.replyPermission(c, (await b.open(c) as any).handle, 'dlg:any', 'allow_once')).toBe('unknown')
+      finish()
+      await new Promise(r => setTimeout(r, 20))
+      expect(existsSync(join(c.runDir, 'tmux-handoff.json'))).toBe(true)
+    })
+
+    test('a turn that already ended hands over its unrecorded events, not the anchor', async () => {
+      const dir = runDir()
+      const first = new SharedTmuxBackend({ kind: 'claude', manager: stubManager(async opts => {
+        opts.onAnchor?.(anchor); opts.onTextChunk?.('final words'); opts.onWaitEnded?.('stop'); return 'final words'
+      }).manager, spawnFor: () => ({}), available: ok })
+      const c = ctx({ executionAttemptId: 'xatt_ho_ended', runDir: dir })
+      await first.submit(c, (await first.open(c) as any).handle, { inputKind: 'text', prompt: 'p' })
+      await new Promise(r => setTimeout(r, 10))  // ended; nobody observed it yet
+      expect(await first.prepareHandoff(c)).toEqual({ ok: true })
+
+      const { manager } = stubManager(async () => { throw new Error('must not send') })
+      ;(manager as any).resumeAwaitReply = async () => { throw new Error('must not re-read a turn that already ended') }
+      const second = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
+      const ev = await collect(second, c)
+      expect(ev.filter(e => e.type === 'text').map(e => (e as any).text).join('')).toBe('final words')
+      expect(ev.find(e => e.type === 'turn.ended')).toMatchObject({ outcome: 'completed', finalText: 'final words' })
+      expect(existsSync(join(dir, 'tmux-handoff.json'))).toBe(false)
+    })
+
+    test('a new backend resumes from the record: locate checks the exact session, observe continues the wait', async () => {
+      const dir = runDir()
+      const first = new SharedTmuxBackend({ kind: 'claude', manager: stubManager(opts => { opts.onAnchor?.(anchor); return new Promise(() => {}) }).manager, spawnFor: () => ({}), available: ok })
+      const c = ctx({ executionAttemptId: 'xatt_ho_resume', runDir: dir })
+      await first.submit(c, (await first.open(c) as any).handle, { inputKind: 'text', prompt: 'the prompt' })
+      expect(await first.prepareHandoff(c)).toEqual({ ok: true })
+
+      const resumed: { text: string; anchor: unknown }[] = []
+      const { manager } = stubManager(async () => { throw new Error('must not send') })
+      ;(manager as any).resumeAwaitReply = async (_w: string, text: string, a: unknown, opts: SendAndAwaitReplyOptions) => {
+        resumed.push({ text, anchor: a })
+        opts.onTextChunk?.('after')
+        opts.onWaitEnded?.('stop')
+        return 'after'
+      }
+      const second = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
+      expect(await second.locate(c, { backendSessionId: 'no-such-session-rtask', backendTurnId: 'x', pid: null, pgid: null, processStartIdentity: null, extra: {} })).toBe('missing')
+      const end = (await collect(second, c)).find(e => e.type === 'turn.ended') as any
+      expect(resumed).toEqual([{ text: 'the prompt', anchor }])
+      expect(end).toMatchObject({ outcome: 'completed', finalText: 'after' })
+      expect(existsSync(join(dir, 'tmux-handoff.json'))).toBe(false)
+    })
+  })
+
   test('after a router restart the turn is not recoverable: observe reports lost, locate unreachable', async () => {
     const b = new SharedTmuxBackend({ kind: 'claude', manager: stubManager(async () => '').manager, spawnFor: () => ({}), available: ok })
     const c = ctx({ executionAttemptId: 'xatt_unknown' })
@@ -285,26 +369,10 @@ describe('SharedTmuxBackend (stub manager)', () => {
 })
 
 // ── Real tmux + the router's Claude profile driving the fake claude CLI ──────
-const FAKE = join(import.meta.dir, '..', '..', 'tmux', 'test-fixtures', 'fake-claude.ts')
 const root = realpathSync(mkdtempSync('/tmp/rtask-tmux-'))
 const realManagers: { m: TmuxCliManager; workdir: string }[] = []
 afterAll(async () => { for (const { m, workdir } of realManagers) await m.killSession(workdir) })
-
-function fakeClaudeManager() {
-  let spawns = 0
-  const profile: TmuxCliProfile = {
-    ...claudeProfile,
-    sessionName: (w: string) => `${claudeProfile.sessionName(w)}-rtask-test`,
-    prepareSpawn: () => {},
-    planSpawn: (w: string) => { spawns++; const t = join(root, `${w.split('/').pop()}.jsonl`); return { argv: [process.execPath, FAKE, t, `${t}.stop`], env: {}, sessionId: 's' } },
-    transcriptPath: (w: string) => join(root, `${w.split('/').pop()}.jsonl`),
-    findLatestTranscript: (w: string) => join(root, `${w.split('/').pop()}.jsonl`),
-    stopSignalPath: (w: string) => `${join(root, `${w.split('/').pop()}.jsonl`)}.stop`,
-    afterStop: () => ({ wait: 'done' }),
-  }
-  const m = new TmuxCliManager(profile, { postStopQuietMs: 200, dialogCheckMs: 300, startupTimeoutMs: 8_000, replyTimeoutMs: 60_000 })
-  return { m, spawnCount: () => spawns }
-}
+const fakeClaudeManager = () => fakeClaudeManagerIn(root)
 
 describe('SharedTmuxBackend through the task service (real tmux, fake claude)', () => {
   test('two tasks on the same workdir reuse the router session; the session survives close', async () => {

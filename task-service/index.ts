@@ -13,6 +13,7 @@ import { checkPrivateDir } from './access'
 import type { TaskBackend } from './backends/backend'
 import { BackendRegistry } from './backends/registry'
 import { finalizeTaskServiceConfig, type TaskServiceConfig, type TaskServiceConfigInput } from './config'
+import type { HandoffReport } from './core/handoff'
 import { TaskService } from './core/service'
 import { IpcServer } from './ipc/server'
 import { startHttpMcp, type HttpMcpServer } from '../mcp/http'
@@ -54,6 +55,11 @@ export interface RunningTaskService {
   /** The Streamable HTTP MCP endpoint, when enabled and started. */
   http: HttpMcpServer | null
   stop(): void
+  /**
+   * Planned restart: hand running tasks to the next router (mutations are
+   * refused as retryable meanwhile; reads keep working), then stop. Never throws.
+   */
+  handoffAndStop(): Promise<HandoffReport | null>
 }
 
 const RETENTION_INTERVAL_MS = 60 * 60 * 1000
@@ -136,6 +142,15 @@ export async function startTaskService(o: StartOptions): Promise<RunningTaskServ
     hasLiveWork: () => started.hasLiveWork(),
     http,
     stop: () => { clearInterval(prune); http?.stop(); server.close(); started.stop(); store.close() },
+    handoffAndStop: async () => {
+      clearInterval(prune)
+      let report: HandoffReport | null = null
+      try { report = await started.handoff() } catch (e) { o.log(`task-service: handoff failed: ${String(e)}`) }
+      for (const [what, close] of [['http', () => http?.stop()], ['socket', () => server.close()], ['service', () => started.stop()], ['store', () => store.close()]] as const) {
+        try { close() } catch (e) { o.log(`task-service: closing ${what} failed: ${String(e)}`) }
+      }
+      return report
+    },
   }
 }
 

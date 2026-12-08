@@ -77,6 +77,22 @@ export interface SendAndAwaitReplyOptions extends SpawnOptions {
    * Optional; chat does not use it.
    */
   onWaitEnded?: (reason: WaitEndReason, info?: WaitEndInfo) => void
+  /**
+   * Head message only: where this wait starts reading, reported right before
+   * the message is pasted. resumeAwaitReply() with the same anchor continues
+   * the wait in another process (planned router restart). Must not throw.
+   */
+  onAnchor?: (anchor: ReplyAnchor) => void
+}
+
+/** Starting point of a reply wait: everything the CLI writes for the turn lies past it. */
+export interface ReplyAnchor {
+  sessionId: string | null
+  transcriptPath: string | null
+  startOffset: number
+  signalPath: string | null
+  baselineStopMs: number
+  beforeSendMs: number
 }
 
 export interface WaitEndInfo {
@@ -416,6 +432,41 @@ export class TmuxCliManager {
       opts.onQueued?.()
       return done
     }
+    return this.beginWait(workdir, text, opts, (owners, markDelivered) => this.doSendAndAwaitReply(workdir, owners, markDelivered))
+  }
+
+  /**
+   * Continue a reply wait another process started (planned router restart):
+   * the message was already pasted, so nothing is sent. Reads the transcript
+   * from the anchor, so text and a stop written in between are picked up.
+   * Registers as the workdir's in-flight wait, exactly like the original, so
+   * later messages are absorbed/queued instead of racing a second wait.
+   * Throws (nothing changed) if the session is gone or a wait is in flight.
+   */
+  async resumeAwaitReply(workdir: string, text: string, anchor: ReplyAnchor, opts: SendAndAwaitReplyOptions = {}): Promise<string> {
+    const name = this.profile.sessionName(workdir)
+    if (this.queues.has(workdir)) throw new Error(`a reply wait is already in flight for ${workdir}`)
+    if (!(await this.hasSession(name))) throw new Error(`session ${name} no longer exists`)
+    if (this.queues.has(workdir)) throw new Error(`a reply wait is already in flight for ${workdir}`)
+    this.knownAlive.add(workdir)
+    if (anchor.sessionId) this.rememberSessionId(workdir, anchor.sessionId)
+    this.dbg(`${this.tag()}: resuming the reply wait for ${workdir} from offset ${anchor.startOffset}`)
+    return this.beginWait(workdir, text, opts, async (owners, markDelivered) => {
+      markDelivered()
+      this.lastUsedAt.set(workdir, Date.now())
+      try {
+        await this.collectReply(workdir, owners, anchor.beforeSendMs, anchor.transcriptPath, anchor.startOffset, anchor.signalPath, anchor.baselineStopMs)
+      } catch (e) {
+        this.dbg(`${this.tag()}: error while waiting for ${workdir}'s resumed reply: ${e}`)
+      }
+    })
+  }
+
+  /** Register `text` as the workdir's in-flight head and run `body` as its wait. */
+  private beginWait(
+    workdir: string, text: string, opts: SendAndAwaitReplyOptions,
+    body: (owners: TurnOwner[], markDelivered: () => void) => Promise<void>,
+  ): Promise<string> {
     const { owner: head, done: headDone } = newOwner(text, opts)
     const owners: TurnOwner[] = [head]
     this.owners.set(workdir, owners)
@@ -424,7 +475,7 @@ export class TmuxCliManager {
     const delivered = new Promise<void>((res, rej) => { markDelivered = res; markNotDelivered = rej })
     delivered.catch(() => {})  // observed by later callers only
     this.headDelivered.set(workdir, delivered)
-    const task = this.doSendAndAwaitReply(workdir, owners, markDelivered)
+    const task = body(owners, markDelivered)
     task.catch(e => markNotDelivered(e))
     this.queues.set(workdir, headDone)
     const cleanup = () => {
@@ -478,6 +529,9 @@ export class TmuxCliManager {
     const startOffset = transcriptBefore && existsSync(transcriptBefore) ? statSync(transcriptBefore).size : 0
     const signalPath = this.profile.stopSignalPath(workdir, sessionId)
     const baselineStopMs = signalPath && existsSync(signalPath) ? statSync(signalPath).mtimeMs : 0
+    try {
+      head.opts.onAnchor?.({ sessionId: sessionId ?? null, transcriptPath: transcriptBefore ?? null, startOffset, signalPath, baselineStopMs, beforeSendMs })
+    } catch (e) { this.dbg(`${this.tag()}: onAnchor for ${workdir} threw: ${e}`) }
 
     await this.sendKeys(name, head.text)
     onDelivered()

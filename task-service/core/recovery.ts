@@ -8,9 +8,9 @@ import { attemptEvent, taskEvent } from './commit'
 import type { Engine } from './engine'
 import { requestAuthorization } from './fallback-runner'
 import { requestFinalize } from './finalize'
+import { OWNER_PHASES, takeBack } from './handoff'
 import { newAttempt, newTurn, NO_OWNER, ownerFor } from './records'
 
-const OWNER_PHASES = new Set(['STARTING', 'ACTIVE', 'WAITING_PERMISSION', 'WAITING_INPUT'])
 const WAITING_PHASES = new Set(['FALLBACK_PENDING', 'WAITING_RETRY', 'WAITING_AUTHORIZATION'])
 
 /** Run once at service start, with admission closed. */
@@ -22,7 +22,9 @@ export async function startupRecovery(engine: Engine): Promise<void> {
       engine.kick(task.taskId)
       continue
     }
-    if (OWNER_PHASES.has(task.phase)) {
+    if (OWNER_PHASES.has(task.phase) && takeBack(engine, task)) {
+      // Planned restart: the same owner continues; observe re-attaches on the kick below.
+    } else if (OWNER_PHASES.has(task.phase)) {
       committer.commit(task.taskId, t => ({
         task: {
           ...t, phase: 'UNKNOWN', needsAttention: true, owner: { ...t.owner, state: 'unknown' },

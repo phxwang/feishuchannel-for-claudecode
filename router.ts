@@ -296,7 +296,7 @@ function scheduleIdleShutdown() {
   idleTimer = setTimeout(() => {
     if (workers.size === 0 && !taskService?.hasLiveWork()) {
       dbg('all workers disconnected, shutting down')
-      shutdown()
+      void shutdown()
     }
   }, IDLE_GRACE_MS)
 }
@@ -1210,22 +1210,38 @@ process.on('SIGUSR1', () => {
 })
 
 let shuttingDown = false
-function shutdown() {
+/** Hard stop for shutdown: handoff (≤ DEFAULT_HANDOFF_TIMEOUT_MS) plus teardown, well inside launchd's 20 s. */
+const SHUTDOWN_HARD_EXIT_MS = 10_000
+async function shutdown() {
   if (shuttingDown) return; shuttingDown = true
   dbg('shutting down')
-  // Stops admission and closes task.sock; running tasks are reconciled on the next start.
-  try { taskService?.stop() } catch (e) { dbg(`task-service stop failed: ${e}`) }
-  sockServer.close()
-  try { unlinkSync(SOCK_PATH) } catch {}
-  releaseRouterLock(LOCK_DIR)
-  try { (wsClient as any).disconnect?.() } catch {}
-  setTimeout(() => process.exit(0), 2000)
+  // Armed first: nothing below may keep the process (and its lock) alive.
+  setTimeout(() => process.exit(0), SHUTDOWN_HARD_EXIT_MS).unref?.()
+  try {
+    // Planned restart: hand running tasks to the next router, then close task.sock and the MCP endpoint.
+    // Tasks not handed off are reconciled on the next start.
+    if (taskService) {
+      const report = await taskService.handoffAndStop()
+      if (report) {
+        const missed = report.notHandedOff.map(x => `${x.taskId} (${x.reason})`).join(', ')
+        dbg(`task-service: handed off ${report.handedOff.length} running task(s)${missed ? `; not handed off: ${missed}` : ''}`)
+      }
+    }
+  } catch (e) {
+    dbg(`task-service handoff/stop failed: ${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    try { sockServer.close() } catch {}
+    try { unlinkSync(SOCK_PATH) } catch {}
+    releaseRouterLock(LOCK_DIR)
+    try { (wsClient as any).disconnect?.() } catch {}
+    setTimeout(() => process.exit(0), 2000)
+  }
 }
-process.on('SIGTERM', shutdown)
+process.on('SIGTERM', () => { void shutdown() })
 // Safety net: a stray promise rejection (e.g. from a background task-service step) is
 // logged instead of terminating the router and every chat route with it.
 process.on('unhandledRejection', (reason) => { dbg(`unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`) })
-process.on('SIGINT', shutdown)
+process.on('SIGINT', () => { void shutdown() })
 process.on('exit', () => releaseRouterLock(LOCK_DIR))
 
 const access = readAccess()

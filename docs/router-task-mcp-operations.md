@@ -118,6 +118,21 @@ UNKNOWN is an attention state. It never means success and never permits a second
   - The log lists the task ids that are still live.
   - Close or cancel them, and the next restart with no live tasks removes the socket.
 
+## 4a. Planned restart (handoff)
+
+Restart the router with `bun run router:restart -- <launchd label>` (or `launchctl kickstart -k gui/$(id -u)/<label>`). On SIGTERM the router hands its running tasks to the next one instead of leaving them to recovery:
+
+1. Every mutation is refused with `SERVICE_UNAVAILABLE` (`retryable: true`, `sideEffects: none`). Reads keep working until the endpoints close a moment later.
+2. For each task with a running turn, the backend persists what the next router needs (claude/agy/codex tmux: `<runDir>/tmux-handoff.json`, the reply wait's transcript anchor; codex/exec and OpenCode: their stored ids already suffice) and the attempt records `owner.handoff`. The whole step is capped at 5 s.
+3. The new router takes each one back as the **same owner** (`owner.resumed`; same `executionId`, generation and `controlVersion`): no `task.unknown`, no `needsAttention`, no resent input. A tmux turn is re-read from its anchor, so text written while no router was running arrives, exactly once, and a turn that ended meanwhile completes at once.
+4. A pending permission request stays pending under the same `permissionRequestId`; answer it on the new router as usual. A reply whose keystroke was never confirmed is applied again when the prompt shows.
+
+A task that cannot be handed off (input not yet pasted, deadline reached, a backend that cannot resume a turn) takes the crash path: UNKNOWN, then reconcile. `router:restart` prints, per running task, `resumed` or `unknown` and exits non-zero if any was not taken back.
+
+Client side: retry a refused or failed call with the **same** `idempotencyKey` after a few seconds; event cursors stay valid across the restart, and a cut-off long poll is simply issued again.
+
+Limits: only planned restarts (SIGTERM/SIGINT). A Feishu chat reply in flight at the restart is not handed off.
+
 ## 5. Rollback
 
 1. Disable as in §4.
@@ -178,6 +193,6 @@ All backends run through the router's existing execution objects. A task on a wo
 
 `router_capabilities` reports `toolProfile` for each backend (`null` = the agent inherits the host user's CLI tools, MCP servers and plugins).
 
-A tmux turn in flight lives only in router memory. If the router restarts mid-turn, the task becomes UNKNOWN; use `router_task_cancel` or `admin.ts release`. Input is never resent.
+A tmux turn in flight is followed from router memory. A **planned** restart hands it to the next router (§4a). If the router dies without one (crash, `kill -9`), the task becomes UNKNOWN; use `router_task_cancel` or `admin.ts release`. Input is never resent.
 
 Not advertised in phase 1: clean-failure fallback (except Claude's auth failure), checkpoint handoff, same-owner reset resume, native `/goal` on backends other than `claude/tmux`, multi-turn (`router_task_add_turn` returns `UNSUPPORTED_CAPABILITY`).

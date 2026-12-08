@@ -38,6 +38,12 @@ export interface EngineDeps {
 export class Engine implements TimerHost {
   readonly runtimes = new Map<string, Runtime>()
   readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  /**
+   * Per task taken back after a planned restart: permission requests still
+   * open at the handoff. The first time the backend shows each prompt again,
+   * a decision not yet confirmed as applied is sent again (once).
+   */
+  readonly unconfirmedAtTakeover = new Map<string, Set<string>>()
   private busy = new Set<string>()
   private again = new Set<string>()
   private stopped = false

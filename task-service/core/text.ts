@@ -34,11 +34,13 @@ export class TextStreams {
     this.streams.set(streamId, text)
   }
 
-  apply(streamId: string, text: string, mode: 'snapshot' | 'append'): TextOp[] {
+  apply(streamId: string, text: string, mode: 'snapshot' | 'append' | 'cumulative'): TextOp[] {
     const prev = this.streams.get(streamId) ?? ''
     const ops: TextOp[] = []
     let next: string
     let delta: string
+    // Re-read text that is still catching up with what is already recorded.
+    if (mode === 'cumulative' && prev.startsWith(text)) return ops
     if (mode === 'append') {
       next = prev + text
       delta = text
