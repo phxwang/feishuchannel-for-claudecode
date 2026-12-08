@@ -7,6 +7,8 @@
       "dependencies": {
         "@larksuiteoapi/node-sdk": "^1.5.0",
         "@modelcontextprotocol/sdk": "^1.0.0",
+        "ajv": "^8.18.0",
+        "ajv-formats": "^3.0.1",
         "ansi-to-html": "^0.7.2",
         "playwright-core": "^1.65.0",
         "zod": "^3.22.0",

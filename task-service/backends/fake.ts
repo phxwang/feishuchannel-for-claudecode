@@ -4,7 +4,7 @@
  * can assert that no input is ever delivered twice.
  */
 import type {
-  AttemptContext, BackendCapabilities, BackendEvent, BackendHandle, LocateResult, NotSentCode, OpenResult, ReleaseResult, SubmitResult, TaskBackend,
+  AttemptContext, BackendCapabilities, BackendEvent, BackendHandle, LocateResult, NotSentCode, OpenResult, ReleaseResult, SubmitResult, TaskBackend, ToolProfile,
 } from './backend'
 import { notSent } from './backend'
 
@@ -67,12 +67,16 @@ export class FakeBackend implements TaskBackend {
     return s
   }
 
+  /** Declared tool profile; none by default (a backend that inherits the host user's tools). */
+  toolProfile: ToolProfile | undefined = undefined
+
   async capabilities(): Promise<BackendCapabilities> {
     return {
       kind: 'fake', mode: 'exec', available: this.available, availabilityReason: this.available ? null : 'disabled',
       features: { isolatedSession: true, samePrimaryTurns: false, recoverAcceptedTurn: true, permissionReply: true, cancel: true, eventReplay: true },
       permissionModes: ['broker', 'backend_policy'],
       fallback: { orderedFallback: true, supportedFallbackTriggers: ALL_TRIGGERS, cleanFailureFallback: true, checkpointHandoff: true, sameOwnerResetRecovery: false, nativeGoal: false },
+      ...(this.toolProfile ? { toolProfile: this.toolProfile } : {}),
     }
   }
 

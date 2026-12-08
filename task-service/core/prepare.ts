@@ -1,6 +1,7 @@
 /** router_task_prepare (design doc §9.3). No backend I/O. */
 import { resolveWorkdir, type AccessContext } from '../access'
-import type { BackendCapabilities } from '../backends/backend'
+import type { BackendCapabilities, ToolProfile } from '../backends/backend'
+import { outputSchemaProblem } from '../backends/output-schema'
 import type { BackendRegistry } from '../backends/registry'
 import { DomainError } from '../errors'
 import { fallbackPlanSha256, validateTaskPolicy } from '../fallback/policy'
@@ -50,6 +51,26 @@ function validateOutputSchema(args: PrepareArgs, caps: (BackendCapabilities | un
       throw new DomainError('UNSUPPORTED_CAPABILITY', `Backend ${cand.kind}/${cand.mode} does not accept assignment.outputSchema.`, { candidateIndex: i, kind: cand.kind, mode: cand.mode })
     }
   })
+  // Some backends check the answer in the router: a schema it cannot compile must fail now, not after a run.
+  const problem = outputSchemaProblem(args.assignment.outputSchema)
+  if (problem) throw new DomainError('INVALID_REQUEST', problem)
+}
+
+const SANDBOX_RANK: Record<ToolProfile['sandbox'], number> = { 'read-only': 0, 'workspace-write': 1, none: 2 }
+
+/** A fallback never runs the task with more power than the primary declared (e.g. read-only codex → unsandboxed). */
+function validateSandboxOrder(args: PrepareArgs, caps: (BackendCapabilities | undefined)[]): void {
+  const primary = caps[0]?.toolProfile
+  if (!primary) return
+  caps.forEach((c, i) => {
+    if (i === 0) return
+    const sandbox = c?.toolProfile?.sandbox ?? 'none'
+    if (SANDBOX_RANK[sandbox] > SANDBOX_RANK[primary.sandbox]) {
+      const cand = args.policy.fallback.candidates[i]
+      throw new DomainError('UNSUPPORTED_CAPABILITY', `Fallback ${cand.kind}/${cand.mode} runs with sandbox "${sandbox}", weaker than the primary's "${primary.sandbox}".`,
+        { candidateIndex: i, kind: cand.kind, mode: cand.mode, sandbox, primarySandbox: primary.sandbox })
+    }
+  })
 }
 
 export function prepareTask(deps: PrepareDeps, args: PrepareArgs, caps: (BackendCapabilities | undefined)[]): Record<string, unknown> {
@@ -67,6 +88,7 @@ export function prepareTask(deps: PrepareDeps, args: PrepareArgs, caps: (Backend
   }
   validateTaskPolicy(args.policy, args.backend, args.assignment.inputKind, caps)
   validateOutputSchema(args, caps)
+  validateSandboxOrder(args, caps)
 
   const promptSha256 = sha256Hex(Buffer.from(args.assignment.prompt, 'utf8'))
   const planSha = fallbackPlanSha256(args.policy.fallback)

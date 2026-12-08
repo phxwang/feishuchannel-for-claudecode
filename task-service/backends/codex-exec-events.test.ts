@@ -73,6 +73,15 @@ describe('failureCodeOf', () => {
     expect(failureCodeOf('Reconnecting... 5/5 (unexpected status 401 Unauthorized: token expired)')).toBe('authentication_invalid')
   })
 
+  test('plan and credit exhaustion is quota_exhausted; a 429 after codex gave up retrying is rate_limited (codex-cli 0.169.1 texts)', () => {
+    expect(failureCodeOf("You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at 3:05 PM.")).toBe('quota_exhausted')
+    expect(failureCodeOf("You've hit your usage limit. To get more access now, send a request to your admin")).toBe('quota_exhausted')
+    expect(failureCodeOf('Quota exceeded. Check your plan and billing details.')).toBe('quota_exhausted')
+    expect(failureCodeOf('exceeded retry limit, last status: 429 Too Many Requests, request id: abc')).toBe('rate_limited')
+    expect(failureCodeOf('exceeded retry limit, last status: 500 Internal Server Error')).toBe('execution_failed')
+    expect(failureCodeOf('Reconnecting... 2/5 (unexpected status 429 Too Many Requests)')).toBe('execution_failed')
+  })
+
   test('anything else, or no message, is execution_failed', () => {
     expect(failureCodeOf('model is not supported')).toBe('execution_failed')
     expect(failureCodeOf('unexpected status 500 Internal Server Error')).toBe('execution_failed')

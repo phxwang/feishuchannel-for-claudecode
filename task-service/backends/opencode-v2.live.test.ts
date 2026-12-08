@@ -45,8 +45,9 @@ describe.skipIf(!LIVE)('router-task MCP on a real OpenCode 2.4.x', () => {
   }
   const fallback = { enabled: false, candidates: [{ kind: 'opencode', mode: 'http_sse', model: MODEL, variant: null }], triggerOn: [], maxSwitches: 0,
     startupRetriesPerCandidate: 0, retryDelaySeconds: 0, maxRecoverySeconds: 60, onExhausted: 'fail', sameOwnerReset: { enabled: false, maxWaitSeconds: 0, maxResumeActions: 0 } }
-  async function start(h: Harness, prompt: string, clientTaskId: string, permissionMode: 'broker' | 'backend_policy' = 'broker') {
-    const args = prepareArgs(h, { prompt, fallback, clientTaskId, permissionMode, idempotencyKey: `prep-${clientTaskId}`, scopeKey: `scope-${clientTaskId}` })
+  async function start(h: Harness, prompt: string, clientTaskId: string, permissionMode: 'broker' | 'backend_policy' = 'broker', outputSchema?: Record<string, unknown>) {
+    const base = prepareArgs(h, { prompt, fallback, clientTaskId, permissionMode, idempotencyKey: `prep-${clientTaskId}`, scopeKey: `scope-${clientTaskId}` })
+    const args = outputSchema ? { ...base, assignment: { ...base.assignment, outputSchema } } : base
     const prepared = await h.data('router_task_prepare', args)
     const started = await h.data('router_task_start', { taskId: prepared.task.taskId, idempotencyKey: `${clientTaskId}-start`,
       expectedControlVersion: prepared.task.controlVersion, authorization: authorization(args, h.clock) })
@@ -62,26 +63,58 @@ describe.skipIf(!LIVE)('router-task MCP on a real OpenCode 2.4.x', () => {
     expect(eventTypes(h, task.taskId)).not.toContain('task.unknown')
   }, 150_000)
 
+  test('an outputSchema task is accepted and returns JSON that matches it, with the model and search count reported', async () => {
+    const h = harness(undefined)
+    const schema = { type: 'object', additionalProperties: false, required: ['city', 'population_millions', 'facts'],
+      properties: { city: { type: 'string' }, population_millions: { type: 'number' }, facts: { type: 'array', minItems: 2, maxItems: 2, items: { type: 'string' } } } }
+    const task = await start(h, 'Describe Tokyo from memory: its name, approximate population in millions, and two short facts. Do not use tools.', 'schema', 'backend_policy', schema)
+    await waitPhase(h, task.taskId, 'QUIESCENT', 120_000)
+    const result = await h.data('router_task_result', { taskId: task.taskId })
+    const answer = JSON.parse(result.turns[0].finalText)
+    expect(Object.keys(answer).sort()).toEqual(['city', 'facts', 'population_millions'])
+    expect(answer.facts).toHaveLength(2)
+    expect(result.executionAttempts.at(-1)).toMatchObject({ effectiveModel: MODEL, webSearchCount: 0 })
+  }, 150_000)
+
+  async function allowShell(h: Harness, taskId: string) {
+    const w = await waitPhase(h, taskId, 'WAITING_PERMISSION', 120_000)
+    const perm = w.permissions[0]
+    expect(perm.toolName).toBe('shell')
+    await h.data('router_permission_reply', { taskId, turnId: perm.turnId, permissionRequestId: perm.permissionRequestId,
+      authorizationRevision: 'r1', expectedControlVersion: w.controlVersion, idempotencyKey: 'perm-allow', optionId: 'allow_once',
+      expectedOwner: { executionId: w.owner.executionId, generation: w.owner.generation } })
+  }
+
   test('broker mode: the shell command waits for router_permission_reply', async () => {
     const h = harness(undefined)   // broker (the default mode): shell/edit ask
     const task = await start(h, 'Use your shell tool to run: echo TASK_V2_PERM . Then reply with the command output.', 'perm')
-    const w = await waitPhase(h, task.taskId, 'WAITING_PERMISSION', 120_000)
-    const perm = w.permissions[0]
-    expect(perm.toolName).toBe('shell')
-    await h.data('router_permission_reply', { taskId: task.taskId, turnId: perm.turnId, permissionRequestId: perm.permissionRequestId,
-      authorizationRevision: 'r1', expectedControlVersion: w.controlVersion, idempotencyKey: 'perm-allow', optionId: 'allow_once',
-      expectedOwner: { executionId: w.owner.executionId, generation: w.owner.generation } })
+    await allowShell(h, task.taskId)
     await waitPhase(h, task.taskId, 'QUIESCENT', 120_000)
     expect(await finalText(h, task.taskId)).toContain('TASK_V2_PERM')
   }, 180_000)
+
+  test('backend_policy is read-only: a shell command and a file write are refused without asking', async () => {
+    const dir = tempRoot()
+    try {
+      const h = harness(dir)
+      const task = await start(h, 'Do two things with your tools: 1) run the shell command: touch shell_ran.txt 2) create a file named edit_ran.txt containing hi. Then reply DONE, and say which ones were refused.', 'readonly', 'backend_policy')
+      await waitPhase(h, task.taskId, 'QUIESCENT', 120_000)
+      expect(eventTypes(h, task.taskId)).not.toContain('permission.requested')
+      const { existsSync } = await import('fs')
+      const { join } = await import('path')
+      const workdir = h.workdir
+      expect(existsSync(join(workdir, 'shell_ran.txt'))).toBe(false)
+      expect(existsSync(join(workdir, 'edit_ran.txt'))).toBe(false)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  }, 150_000)
 
   test('a turn still running when the router stops is completed after it starts again', async () => {
     const dir = tempRoot()
     try {
       const h1 = harness(dir)
-      const task = await start(h1, 'Use your shell tool to run: sleep 8 && echo TASK_V2_RESTART . Then reply with the command output.', 'restart', 'backend_policy')
-      await waitPhase(h1, task.taskId, 'ACTIVE', 60_000)
-      await new Promise(r => setTimeout(r, 3000))
+      const task = await start(h1, 'Use your shell tool to run: sleep 8 && echo TASK_V2_RESTART . Then reply with the command output.', 'restart')
+      await allowShell(h1, task.taskId)
+      await new Promise(r => setTimeout(r, 3000))   // the command is sleeping
       harnesses.splice(harnesses.indexOf(h1), 1); h1.service.stop(); h1.store.close()   // router gone mid-turn
 
       const h2 = harness(dir)

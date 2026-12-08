@@ -40,8 +40,8 @@ export interface BackendCapabilities {
 export interface ToolProfile {
   /** Live web search is enabled by the router for every task. */
   webSearch: boolean
-  /** Sandbox the router forces for model-generated commands. */
-  sandbox: 'read-only' | 'workspace-write'
+  /** Sandbox the router forces for model-generated commands ('none': the backend has no sandbox). */
+  sandbox: 'read-only' | 'workspace-write' | 'none'
   /** False when user-level MCP servers/plugins are not loaded. */
   hostUserTools: boolean
   /** Accepts `assignment.outputSchema`. */
