@@ -1,7 +1,8 @@
 /**
  * Builds the task backends from the finalized `taskService` config. Every
- * backend runs through the router's EXISTING execution objects: OpenCode
- * through the router's OpenCodeAdapter and per-workdir session binding;
+ * backend runs through the router's EXISTING execution objects: OpenCode 1.x
+ * through the router's OpenCodeAdapter and per-workdir session binding
+ * (OpenCode 2.4.x, `nativeV2`: one session per attempt on the same server);
  * Claude, agy and Codex through the router's TmuxCliManager instances (the
  * same per-workdir tmux sessions chat uses). The task service only adds the
  * MCP-facing ledger on top.
@@ -18,6 +19,7 @@ import type { AuthCheck } from './claude-auth'
 import { CodexExecBackend } from './codex-exec'
 import { FakeBackend } from './fake'
 import { OpenCodeTaskBackend } from './opencode'
+import { OpenCodeV2TaskBackend, type OpenCodeV2TaskBackendOptions } from './opencode-v2'
 import { SharedTmuxBackend, type TmuxTaskKind } from './tmux-shared'
 
 export interface TmuxCliDeps {
@@ -33,6 +35,8 @@ export interface TmuxCliDeps {
 
 export interface FactoryDeps {
   openCodeAdapter: OpenCodeAdapter | null
+  /** Set when `agents.opencode.nativeV2` is true: the server speaks OpenCode 2.4.x, so tasks use the v2 backend. */
+  openCodeV2?: OpenCodeV2TaskBackendOptions
   /** The router's per-workdir OpenCode session lookup/creation. */
   openCodeSessionFor?: (directory: string) => Promise<string>
   openCodeSessionMissing?: (directory: string, sessionId: string) => void
@@ -55,7 +59,8 @@ export function createTaskBackends(config: TaskServiceConfig, _paths: TaskServic
   const out: TaskBackend[] = []
   const b = config.backends
   if (b.opencode) {
-    if (deps.openCodeAdapter) out.push(new OpenCodeTaskBackend(deps.openCodeAdapter, { sessionFor: deps.openCodeSessionFor, onSessionMissing: deps.openCodeSessionMissing }))
+    if (deps.openCodeV2) out.push(new OpenCodeV2TaskBackend(deps.openCodeV2))
+    else if (deps.openCodeAdapter) out.push(new OpenCodeTaskBackend(deps.openCodeAdapter, { sessionFor: deps.openCodeSessionFor, onSessionMissing: deps.openCodeSessionMissing }))
     else deps.log('task-service: backends.opencode is configured but agents.opencode is missing; OpenCode tasks are unavailable')
   }
   for (const kind of ['claude', 'agy', 'codex'] as const) {

@@ -26,7 +26,7 @@ How to enable, use, observe, disable and roll back the router task service and i
        allowedAgents: [opencode, claude, codex, agy]
        requireGitWorktree: false
      backends:
-       opencode: { models: ["deepseek/deepseek-flash"] }   # endpoint/password from agents.opencode
+       opencode: { models: ["deepseek/deepseek-flash"] }   # endpoint/password from agents.opencode; OpenCode 2.4.x needs agents.opencode.nativeV2: true
        claude:   { models: ["opus", "sonnet"] }
        codex:
          models: ["gpt-5.5-codex"]
@@ -151,7 +151,7 @@ Limits: only planned restarts (SIGTERM/SIGINT). A Feishu chat reply in flight at
 
    | Backend | What to check |
    |---|---|
-   | OpenCode | Session status in `opencode serve` |
+   | OpenCode | 2.4.x: `GET /api/session/active` and the session's `/message` (an `idle` item ends the turn). 1.x: session status in `opencode serve` |
    | Claude / agy / Codex | The workdir's tmux session (`tmux ls`, `tmux capture-pane -p -t <session>`): confirm no turn is still running |
 
 3. Only once you have confirmed that nothing the task owns is still running:
@@ -184,7 +184,7 @@ All backends run through the router's existing execution objects. A task on a wo
 
 | kind/mode | permission modes | fallback triggers (before delivery) | notes |
 |---|---|---|---|
-| `opencode/http_sse` | broker, backend_policy | backend_unavailable, startup_failed, rate_limited, provider_unavailable | The router's `OpenCodeAdapter`. One session per workdir (`task:workdir:<dir>` binding). A busy session is refused. |
+| `opencode/http_sse` | broker, backend_policy | backend_unavailable, startup_failed, rate_limited, provider_unavailable | **OpenCode 2.4.x** (`agents.opencode.nativeV2: true`): `OpenCodeV2TaskBackend`, one session per execution attempt on the same `opencode serve` (deterministic `ses_` id, so open is retry-safe; the session is kept for audit). The prompt id is idempotent, so a lost acknowledgement is re-sent safely. State is re-derived from `/inbox`, `/message` and `/permission` on every poll, so observation survives a router restart. In `broker` mode each task session asks for every `shell` command and every `edit` (OpenCode files both write and edit under `edit`), so the MCP client decides them; reads are allowed. `backend_policy` keeps OpenCode's own rules. `toolName` is the OpenCode action (`shell`, `edit`). Basic auth from `agents.opencode.passwordEnv`. **OpenCode 1.x** (`nativeV2: false`): the router's `OpenCodeAdapter`, one session per workdir (`task:workdir:<dir>` binding), a busy session is refused; against a 2.x server this backend reports unavailable. |
 | `claude/tmux` | broker (menus), backend_policy (auto-deny) | backend_unavailable, startup_failed, authentication_invalid (+ authentication_invalid at clean_failure) | The router's `tmuxClaude`, shared with chat. A busy session is refused. Preflight runs `claude auth status --json`; a first-request `verification_required` / `authentication_failed` API error is the clean-failure auth case. |
 | `agy/tmux` | broker (menus), backend_policy (auto-deny) | backend_unavailable, startup_failed | The router's `tmuxAgy`, shared with chat. The quota cooldown is respected. |
 | `codex/tmux` | broker (menus), backend_policy (auto-deny) | backend_unavailable, startup_failed | The Codex profile on the shared tmux manager |

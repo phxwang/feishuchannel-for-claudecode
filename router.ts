@@ -1160,6 +1160,10 @@ if (infraConfig?.taskService) {
       },
       buildBackends: (cfg, paths) => createTaskBackends(cfg, paths, {
         openCodeAdapter,
+        // OpenCode 2.4.x has no 1.x API: tasks get their own v2 session per attempt on the same server.
+        openCodeV2: openCodeCfg?.nativeV2
+          ? { baseUrl: openCodeCfg.baseUrl, passwordEnv: openCodeCfg.passwordEnv, requestTimeoutMs: openCodeCfg.requestTimeoutSeconds * 1000 }
+          : undefined,
         log: dbg,
         codexExecBin: codexTaskBin,
         // Same binding store + creation lock chat uses; keyed by workdir so tasks on one workdir share its session.
