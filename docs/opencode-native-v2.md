@@ -1,6 +1,10 @@
 # OpenCode native v2 insertion and delivery (feature-gated)
 
-Status: implementation for isolated acceptance testing, **not deployed and not production-certified**. Legacy remains the default. Reference design: https://feishu.cn/docx/HRDDd2QGnomWolxn1KdcvMJ7n24 (v2.1).
+Status: implementation for isolated acceptance testing, **not deployed and not production-certified**. Legacy remains the default.
+
+**Target protocol: OpenCode 2.4.x** (`opencode serve`, verified on 2.4.5; the EC2 host runs 2.4.6). Earlier drafts of this mode targeted a pre-release v2 API (`session.next.*` events, `/api/session/{id}/history` and `/event`) that 2.4.x does not have. The legacy adapter (`nativeV2: false`) only speaks the OpenCode 1.x API; against a 2.x server its health check now reports unhealthy instead of mistaking the web UI's `200 text/html` for a status response.
+
+**Auth:** when the server sets `OPENCODE_SERVER_PASSWORD`, put the same value in the router's environment and name that variable in `passwordEnv`. The router sends HTTP Basic auth as user `opencode` (both adapters, all requests and event streams). Bearer is rejected by every OpenCode version checked. Reference design: https://feishu.cn/docx/HRDDd2QGnomWolxn1KdcvMJ7n24 (v2.1).
 
 ## Enable only in an isolated test route
 
@@ -58,20 +62,25 @@ Native mode resolves its model from the per-chat `agent.model`, then the project
 ## User semantics
 
 - Ordinary messages default to `delivery: steer`: while busy they join the current execution group, observer, text owner and progress card. Admission is acknowledged as “submitted, awaiting executor reception”, not “processed”. The next safe step boundary may be after a long-running tool; no instant preemption is promised.
-- `/queue <task>` explicitly admits a separate group with `delivery: queue`. It is not declared consumed until the native durable `session.next.prompted` event arrives.
-- `/stop` uses native `/interrupt`, not abort-and-resubmit. Pending input is not deleted. The coordinator becomes suspended to prevent a later prompt from accidentally waking that pending work; inspect/rebind the session explicitly before resuming.
+- `/queue <task>` explicitly admits a separate group with `delivery: queue`. It is not declared consumed until the input leaves `/inbox` and appears as a user item in `/message`.
+- `/stop` uses native `/interrupt`, not abort-and-resubmit. Pending input is not deleted. The coordinator becomes suspended so a later prompt can never wake that pending work; the chat's next message unbinds it and starts a fresh OpenCode session (the old one is left as is for inspection). Detected foreign input does the same.
 - Native API failures never fall back to legacy or automatically repeat the prompt. A lost admission acknowledgement is `outcome_unknown`; the same deterministic ID remains associated with the source message and is observed, not resubmitted.
-- Input IDs use `msg_` plus a session/source-message SHA-256 prefix (26 hex characters), accepted by the installed service. Within one process exact duplicate events return the same result. A conflicting duplicate is rejected. No crash-recovery/exactly-once guarantee is made.
+- Input IDs use `msg_` plus a session/source-message SHA-256 prefix (26 hex characters). `POST /prompt` is idempotent per id (verified: the same id twice yields one user message and one turn). Within one process exact duplicate events return the same result. A conflicting duplicate is rejected. No crash-recovery/exactly-once guarantee is made.
 
 ## Ownership and completion
 
-The coordinator key contains endpoint, realpath directory and session. Only one source conversation may own its active/queued groups. Reusing a persisted native session first requires bounded idle proof and a finite history baseline; an active session or one with preexisting unconsumed admissions is not silently adopted/woken after router restart.
+The coordinator key contains endpoint, realpath directory and session. Only one source conversation may own its active/queued groups. Reusing a persisted native session first requires bounded idle proof (`/api/session/active`) and an empty `/inbox`; an active session or one with queued input is not silently adopted/woken after router restart.
 
-Durable `session.next.prompted` marks input consumption, and the subsequent `session.next.step.started` associates assistant IDs with that execution group. No v2 `parentID` is invented. Unknown external input suspends the coordinator and suppresses that work's output. A new message arriving after proven idle creates a fresh group rather than losing its reply under a stale “absorbed” flag. Queue inputs maintain their own group and manifest.
+**Authoritative state is `/inbox` + `/message`, never the live stream.** OpenCode 2.4.x has no replayable per-session event history (the experimental `/api/experimental/session/{id}/log` returns only its `log.synced` marker), so the coordinator re-derives everything that matters from the stored items:
 
-A single native SSE reader only parses/enqueues bounded durable events; it never awaits Feishu or ownership HTTP. Durable sequence gaps and SSE disconnects are repaired through exclusive `history?after=<seq>&limit=100` pages (the API rejects larger limits). A live-but-silent stream is calibrated every 5 seconds too. Polling is serialized (no overlapping reader/poller or duplicate ownership mutation). Idle proof uses `/api/session/active` (sessions absent from the drain map are inactive); the installed 1.18.15 build answers `/session/{id}/wait` with 503, so `/wait` is not used. Completion additionally requires all inputs consumed and an owned completed assistant projection, with `tool-calls` not considered final.
+- Ownership: in `/message` order, each of our user inputs (by id) owns the `assistant` and `idle` items up to the next user input. A foreign *user* input after ours suspends the coordinator and suppresses that work's output; the agent's own synthetic/compaction items do not.
+- Completion: every input of the group has left `/inbox`, the session is not in `/api/session/active`, and the group's last owned item is an `idle` item. `idle.outcome` other than `succeeded` closes the group with `execution_<outcome>` and the error message; the text produced so far is still delivered.
+- `/message` is read newest-first and only back to the oldest open input (bounded pages), so a long session costs only its tail. The first page asks `order=desc`; later pages send only the cursor, which carries the order (2.4.5 rejects `order` together with `cursor` with 400). The end of the list is an empty page. An input that never reached the server is simply not found: its group ends by its own timeout, others are unaffected.
+- A group ends only when an `idle` item follows its latest input and latest assistant step, so an earlier execution's `idle` never closes a group whose steered/queued input is still running.
 
-Native progress consumes **durable completed text parts**, not speculative token deltas. This provides mid-task explanations without mixing v2 and legacy live-event schemas. Final reconciliation retrieves the paginated ordered native message projection. It filters by owned assistant IDs and ignores reasoning/synthetic/ignored text. The successful legacy task-timeout implementation is unchanged.
+The global `/api/event` stream (volatile by contract) is used for live progress only: tool start/finish (tool names from `session.tool.input.started`), completed text parts (`session.text.ended`, keyed by `ordinal` — the index among the message's text parts, matching the stored content), and early ownership (`session.inbox.delivered` → `session.step.started`). The coordinator subscribes before posting an input, filters by `sessionID`, de-duplicates by the per-session `durable.seq`, and reconnects on its own. A permission whose source step was missed live is attributed from `/message` before it is surfaced. Polling is serialized (no overlapping reader/poller or duplicate ownership mutation).
+
+Native progress consumes **completed text parts**, not token deltas. Final reconciliation filters stored assistant items by ownership and keeps their text parts in order. The successful legacy task-timeout implementation is unchanged.
 
 ## Delivery and display guarantees
 
@@ -86,9 +95,21 @@ Native progress consumes **durable completed text parts**, not speculative token
 
 ## Resource limits
 
-Per coordinator: 32 pending groups, 4096 retained input identities, 1024 queued SSE records, 1 MiB SSE framing buffer, 4 MiB per JSON response, up to 5 history pages per calibration and 20 message pages per final projection. Baseline history scan is capped at 100 pages. The router caps native coordinators at 256. Limits fail explicitly rather than silently guessing turn ownership. A full input ledger requires a new/rebound session; it is not evicted in a way that could reexecute duplicate input.
+Per coordinator: 32 pending groups, 4096 retained input identities, 1 MiB SSE framing buffer, 4 MiB per JSON response, 20 newest-first message pages (100 items each) per projection. The router caps native coordinators at 256. Limits fail explicitly rather than silently guessing turn ownership. A full input ledger requires a new/rebound session; it is not evicted in a way that could reexecute duplicate input.
 
-## Evidence and tests (2026-11-13, Beijing time)
+## Evidence and tests: OpenCode 2.4.5 (2026-12-08)
+
+Against a local `opencode serve` 2.4.5 with `OPENCODE_SERVER_PASSWORD` set and `deepseek/deepseek-flash`:
+
+- `/api/info`: no auth → 401, Bearer → 401, Basic `opencode:<password>` → 200.
+- `/api/session/{id}/history` and `/api/session/{id}/event` are absent from `/openapi.json`; the 1.x `/session/*` paths are gone and unknown paths answer `200 text/html`.
+- Same prompt `id` posted twice: both 200 with the same inbox item; one user message, one turn.
+- Live event order for one turn: `inbox.enqueued` → `execution.started` → `inbox.delivered` → `step.started` → `text.started/delta/ended` → `step.ended` → `execution.succeeded`, all with a contiguous per-session `durable.seq` (except `text.delta` and `usage.updated`).
+- `adapters/opencode/v2-coordinator.live.test.ts` (opt-in, `OPENCODE_LIVE=1`) drives the coordinator through the real server: Basic vs Bearer, a plain reply, a turn with a bash tool (live text keys equal the final ones), three turns on one session read in 2-item pages (each reply excludes the earlier ones), and `/stop` interrupting a running tool.
+
+Not yet verified: a Feishu group end to end, and permission prompts from a real server (the reply body `{decision: once|reject}` and `source.messageID` are taken from the 2.4.5 OpenAPI).
+
+## Earlier evidence (2026-11-13, OpenCode 1.18.15, pre-release v2 API; superseded)
 
 Read-only `/global/health` on the installed service reported version 1.18.15. Its `/doc` exposes both legacy and native API families. In isolated `/tmp/feishuchannel-steer-probe-20261113` sessions only:
 
@@ -98,7 +119,7 @@ Read-only `/global/health` on the installed service reported version 1.18.15. It
 - A controlled model/tool probe did not reach `step.started` or a tool within 85 seconds. Only that isolated session was interrupted. Therefore **real busy-tool insertion/queue timing remains unverified**, not disproven and not certified.
 - No business session injection, deployment, service restart, live router configuration edit or live Feishu message/card acceptance test was performed.
 
-Mock HTTP/durable-boundary regressions cover busy A + B/C steer, explicit queue, idle/admission races, duplicate/ambiguous acknowledgements, cross-chat/foreign input isolation, source-owned permissions, configured timeouts, serial terminal card races, same-name parallel tools, prefix/revision/Unicode delivery and final completion after partial streaming.
+Mock regressions (`v2-coordinator.test.ts`, shaped after the 2.4.5 run) cover busy A + B/C steer, explicit queue, idle/admission races, duplicate/ambiguous acknowledgements, cross-chat/foreign input isolation, source-owned permissions, configured timeouts, serial terminal card races, same-name parallel tools, prefix/revision/Unicode delivery and final completion after partial streaming.
 
 Run:
 

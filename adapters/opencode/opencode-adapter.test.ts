@@ -12,7 +12,7 @@
  * with prompt_async and finalizes from the message list once idle.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { describeTaskTimeout, formatTaskDuration, OpenCodeAdapter, OpenCodeError } from './opencode-adapter'
+import { describeTaskTimeout, formatTaskDuration, healthFromResponse, OpenCodeAdapter, OpenCodeError } from './opencode-adapter'
 
 let server: ReturnType<typeof Bun.serve>
 let baseUrl: string
@@ -132,6 +132,27 @@ function task(overrides: Partial<{ taskId: string; sessionId: string; prompt: st
 describe('health', () => {
   test('healthy on 200 from /session/status', async () => {
     expect((await adapter().health({ workdir: '/x' })).healthy).toBe(true)
+  })
+
+  test('a 2xx that is not the status JSON is unhealthy (OpenCode 2.x serves its web UI there)', async () => {
+    const res = (body: string | null, init: ResponseInit) => new Response(body, init)
+    expect(await healthFromResponse(res('<!doctype html>', { status: 200, headers: { 'content-type': 'text/html' } }), '/session/status'))
+      .toMatchObject({ healthy: false, detail: expect.stringContaining('text/html') })
+    expect(await healthFromResponse(res('{"x":', { status: 200, headers: { 'content-type': 'application/json' } }), '/p')).toMatchObject({ healthy: false, detail: expect.stringContaining('malformed') })
+    expect(await healthFromResponse(res('[]', { status: 200, headers: { 'content-type': 'application/json' } }), '/p')).toMatchObject({ healthy: false })
+    expect(await healthFromResponse(res('{}', { status: 401, headers: { 'content-type': 'application/json' } }), '/p')).toEqual({ healthy: false, detail: 'HTTP 401' })
+    expect(await healthFromResponse(res('{}', { status: 404 }), '/p')).toEqual({ healthy: false, detail: 'HTTP 404' })
+    expect(await healthFromResponse(res('{}', { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } }), '/p')).toEqual({ healthy: true })
+  })
+
+  test('sends HTTP Basic auth (user opencode), never Bearer', async () => {
+    process.env.OPENCODE_TEST_PW = 's3cret'
+    try {
+      const seen: string[] = []
+      const fetchImpl = (async (_u: any, init: any = {}) => { seen.push(init.headers?.Authorization ?? ''); return Response.json({}) }) as typeof fetch
+      await new OpenCodeAdapter({ baseUrl, requestTimeoutSeconds: 5, taskTimeoutSeconds: 5, passwordEnv: 'OPENCODE_TEST_PW' }, fetchImpl).health({ workdir: '/x' })
+      expect(seen).toEqual([`Basic ${Buffer.from('opencode:s3cret').toString('base64')}`])
+    } finally { delete process.env.OPENCODE_TEST_PW }
   })
 })
 

@@ -73,5 +73,6 @@ describe('independent serial progress cards', () => {
   })
   test('summary redaction precedes truncation and commands are not needed', () => {
     expect(safeSummary('Bearer abcsecret token=hello https://u:p@host sk-12345')).not.toMatch(/abcsecret|hello|u:p|12345/)
+    expect(safeSummary('Authorization: Basic b3BlbmNvZGU6c2VjcmV0')).not.toContain('b3BlbmNvZGU6c2VjcmV0')
   })
 })

@@ -544,7 +544,7 @@ async function handleOpenCodeTask(route: NonNullable<ReturnType<typeof resolveRo
 }
 
 // Native v2 is deliberately opt-in and uses separate persistent bindings: changing
-// the flag never silently migrates legacy session/history/model/permission semantics.
+// the flag never silently migrates legacy session/model/permission semantics.
 const nativeCoordinators = new Map<string, V2SessionCoordinator>()
 const nativePermissionOwners = new Map<string, { coordinator: V2SessionCoordinator; groupId: string; card?: ProgressCard; chatId: string }>()
 const nativeRoots = new Map<string, { chatId: string; messageId: string }>()
@@ -602,6 +602,15 @@ async function handleNativeOpenCodeTask(route: NonNullable<ReturnType<typeof res
     const variant = route.agent.variant?.trim()
     if (variant) selection.variant = variant
     let sessionId = openCodeBindings.get(bindingKey)?.agentSessionId
+    // After /stop or detected foreign input the old coordinator refuses input for good: unbind it and start a
+    // fresh session. The old session is left untouched in OpenCode (its pending input is never woken from here).
+    const stale = sessionId ? nativeCoordinators.get(coordinatorKey(cfg.baseUrl, route.workdir, sessionId)) : undefined
+    if (sessionId && stale?.isSuspended && content.trim() !== '/stop') {
+      dbg(`native opencode: session ${sessionId} was stopped/suspended; binding a fresh session for ${bindingKey}`)
+      nativeCoordinators.delete(coordinatorKey(cfg.baseUrl, route.workdir, sessionId))
+      openCodeBindings.delete(bindingKey)
+      sessionId = undefined
+    }
     if (!sessionId) {
       let creation = inFlightSessionCreations.get(bindingKey)
       if (!creation) {
@@ -675,7 +684,7 @@ async function handleNativeOpenCodeTask(route: NonNullable<ReturnType<typeof res
     }
     if (content.trim() === '/stop') {
       await coordinator.stop(source)
-      await replyText(chatId, messageId, '停止已请求；未消费的排队输入没有删除，不会由路由器自动恢复。')
+      await replyText(chatId, messageId, '停止已请求；未消费的排队输入没有删除，不会由路由器自动恢复。下一条消息将使用新的 OpenCode 会话。')
       return
     }
     const queue = /^\/queue(?:\s|$)/.test(content.trim())

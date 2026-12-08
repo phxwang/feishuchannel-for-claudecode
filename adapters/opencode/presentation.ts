@@ -2,7 +2,7 @@ import type { AgentEvent } from '../agent-adapter'
 
 /** Never derive a public summary from a command/input. Redact before truncating. */
 export function safeSummary(value: string): string {
-  return value.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+  return value.replace(/(Bearer|Basic)\s+\S+/gi, '$1 [redacted]')
     .replace(/(?:sk-|ghp_|github_pat_)[\w-]+/g, '[redacted]')
     .replace(/(token|password|secret|api[_-]?key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
     .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@/gi, 'https://[redacted]@')
