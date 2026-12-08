@@ -41,6 +41,7 @@ import type {
 } from '../agent-adapter'
 import type { AgentKind } from '../../routing/types'
 import type { OpenCodeModel } from './model'
+import { openCodeAuthHeaders } from './auth'
 import { SSEBuffer } from './sse'
 import { belongsToSession, normalizeOpenCodeEvent, normalizeTurnIdentityEvent, type RawOpenCodeEvent } from './normalize'
 import {
@@ -175,9 +176,7 @@ export class OpenCodeAdapter implements AgentAdapter {
   }
 
   private authHeaders(): Record<string, string> {
-    if (!this.config.passwordEnv) return {}
-    const password = process.env[this.config.passwordEnv]
-    return password ? { Authorization: `Bearer ${password}` } : {}
+    return openCodeAuthHeaders(this.config.passwordEnv)
   }
 
   private async requestJson(path: string, init: RequestInit = {}, query?: Record<string, string | undefined>): Promise<any> {
@@ -207,7 +206,7 @@ export class OpenCodeAdapter implements AgentAdapter {
       const timer = setTimeout(() => controller.abort(), this.config.requestTimeoutSeconds * 1000)
       try {
         const res = await this.fetchImpl(this.url(this.paths.health), { headers: this.authHeaders(), signal: controller.signal })
-        return { healthy: res.ok, detail: res.ok ? undefined : `HTTP ${res.status}`, checkedAt: new Date().toISOString() }
+        return { ...await healthFromResponse(res, this.paths.health), checkedAt: new Date().toISOString() }
       } finally { clearTimeout(timer) }
     } catch (e) {
       return { healthy: false, detail: String(e), checkedAt: new Date().toISOString() }
@@ -591,5 +590,26 @@ export class OpenCodeAdapter implements AgentAdapter {
   async getDiff(sessionId: string, taskId?: string): Promise<FileDiff[]> {
     const raw = await this.requestJson(this.url(this.paths.diff(sessionId), { messageID: taskId, directory: this.directories.get(sessionId) })) as Array<{ file?: string; patch?: string }>
     return (Array.isArray(raw) ? raw : []).map(d => ({ path: String(d.file ?? ''), diff: String(d.patch ?? '') }))
+  }
+}
+
+/**
+ * A 2xx alone proves nothing: OpenCode 2.x answers unknown paths (including
+ * the 1.x `/session/status`) with its web UI, `200 text/html`. Healthy only
+ * when the probe returns the JSON object the 1.x status endpoint promises.
+ */
+export async function healthFromResponse(res: Response, path: string): Promise<{ healthy: boolean; detail?: string }> {
+  if (!res.ok) return { healthy: false, detail: `HTTP ${res.status}` }
+  const type = res.headers.get('content-type') ?? ''
+  if (!/\bjson\b/i.test(type)) {
+    void res.body?.cancel().catch(() => {})
+    return { healthy: false, detail: `${path} returned ${type || 'no content type'}, not JSON: not the OpenCode 1.x API (OpenCode 2.x needs nativeV2)` }
+  }
+  try {
+    const body = await res.json()
+    if (body && typeof body === 'object' && !Array.isArray(body)) return { healthy: true }
+    return { healthy: false, detail: `${path} returned JSON that is not a status object` }
+  } catch {
+    return { healthy: false, detail: `${path} returned malformed JSON` }
   }
 }
