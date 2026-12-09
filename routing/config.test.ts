@@ -142,13 +142,12 @@ projects:
   })
 })
 
-test('native insertion and text streaming require explicit opt-in and accept independent flags', () => {
+test('native v2 is the default, legacy v1 is an explicit opt-out, and text streaming stays opt-in', () => {
   const root = tmpRoot()
   const raw: any = { ...baseConfig(root), agents: { opencode: { type: 'opencode', baseUrl: 'http://localhost:4096',
     requestTimeoutSeconds: 10, taskTimeoutSeconds: 3600, maxConcurrency: 4 } } }
-  const legacy = validateRouterConfig(raw, [root]).agents.opencode!
-  expect([legacy.nativeV2, legacy.streamText]).toEqual([false, false])
-  raw.agents.opencode.nativeV2 = true
   const native = validateRouterConfig(raw, [root]).agents.opencode!
   expect([native.nativeV2, native.streamText]).toEqual([true, false])
+  const legacy = validateRouterConfig({ ...raw, agents: { opencode: { ...raw.agents.opencode, nativeV2: false } } }, [root]).agents.opencode!
+  expect([legacy.nativeV2, legacy.streamText]).toEqual([false, false])
 })

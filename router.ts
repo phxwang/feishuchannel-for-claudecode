@@ -543,7 +543,7 @@ async function handleOpenCodeTask(route: NonNullable<ReturnType<typeof resolveRo
   await flushAttachments()
 }
 
-// Native v2 is deliberately opt-in and uses separate persistent bindings: changing
+// Native v2 (the default) uses separate persistent bindings from legacy 1.x: changing
 // the flag never silently migrates legacy session/model/permission semantics.
 const nativeCoordinators = new Map<string, V2SessionCoordinator>()
 const nativePermissionOwners = new Map<string, { coordinator: V2SessionCoordinator; groupId: string; card?: ProgressCard; chatId: string }>()
