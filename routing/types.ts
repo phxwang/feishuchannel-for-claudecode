@@ -40,9 +40,9 @@ export interface AgentPolicy {
 export interface ProjectConfig {
   workdir: string
   allowedAgents: AgentKind[]
-  /** Per-project overrides for the `agents.opencode` feature flags, so an
-   *  experimental route (e.g. native v2) can be enabled without changing
-   *  every other OpenCode group. Unset values inherit from
+  /** Per-project overrides for the `agents.opencode` feature flags, so one
+   *  route can differ (e.g. a legacy 1.x server with `nativeV2: false`)
+   *  without changing every other OpenCode group. Unset values inherit from
    *  `agents.opencode`. */
   opencode?: {
     nativeV2?: boolean
@@ -89,7 +89,7 @@ export interface OpenCodeAgentConfig {
   /** Absolute cap regardless of progress (seconds). Defaults to 8 hours. */
   taskHardCapSeconds?: number
   maxConcurrency: number
-  /** Native v2 admission/coordinator; opt-in, never migrates legacy bindings. Always shows a progress card. */
+  /** Native v2 (OpenCode 2.4.x) admission/coordinator; the default (schema sets true). `false` selects the legacy 1.x adapter. Never migrates legacy bindings. Always shows a progress card. */
   nativeV2?: boolean
   streamText?: boolean
   /** Native v2 model as `providerID/modelID` (e.g. `deepseek/deepseek-flash`). */

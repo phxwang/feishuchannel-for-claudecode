@@ -56,7 +56,8 @@ const routerConfigSchema = z.object({
       taskTimeoutSeconds: z.number().positive(),
       taskHardCapSeconds: z.number().positive().optional(),
       maxConcurrency: z.number().int().positive(),
-      nativeV2: z.boolean().default(false),
+      // OpenCode 2.4.x (native v2) is the default; set false only for a 1.x server.
+      nativeV2: z.boolean().default(true),
       // progressCards was removed: native mode always shows a progress
       // card. Not strict, so an old config still setting it loads and
       // simply drops the key.

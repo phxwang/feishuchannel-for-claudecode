@@ -1,14 +1,14 @@
-# OpenCode native v2 insertion and delivery (feature-gated)
+# OpenCode native v2 insertion and delivery
 
-Status: implementation for isolated acceptance testing, **not deployed and not production-certified**. Legacy remains the default.
+Status: **native v2 is the default** (`agents.opencode.nativeV2` defaults to `true`). Set `nativeV2: false` only for a server still running OpenCode 1.x.
 
 **Target protocol: OpenCode 2.4.x** (`opencode serve`, verified on 2.4.5; the EC2 host runs 2.4.6). Earlier drafts of this mode targeted a pre-release v2 API (`session.next.*` events, `/api/session/{id}/history` and `/event`) that 2.4.x does not have. The legacy adapter (`nativeV2: false`) only speaks the OpenCode 1.x API; against a 2.x server its health check now reports unhealthy instead of mistaking the web UI's `200 text/html` for a status response.
 
 **Auth:** when the server sets `OPENCODE_SERVER_PASSWORD`, put the same value in the router's environment and name that variable in `passwordEnv`. The router sends HTTP Basic auth as user `opencode` (both adapters, all requests and event streams). Bearer is rejected by every OpenCode version checked. Reference design: https://feishu.cn/docx/HRDDd2QGnomWolxn1KdcvMJ7n24 (v2.1).
 
-## Enable only in an isolated test route
+## Configuration
 
-The optional `agents.opencode` flags all default to false:
+`nativeV2` defaults to `true`; `streamText` defaults to `false`. Leave both out unless you need to change them:
 
 ```yaml
 agents:
@@ -19,13 +19,13 @@ agents:
     taskTimeoutSeconds: 3600
     taskHardCapSeconds: 28800
     maxConcurrency: 4
-    nativeV2: false
-    streamText: false
+    # nativeV2: false   # only for an OpenCode 1.x server
+    # streamText: true
 ```
 
 Native mode always shows a progress card; there is no separate flag for it. (`progressCards` was removed; an old config that still sets it loads fine and the key is ignored.)
 
-To enable these for one project only, override them under that project — every other OpenCode group keeps inheriting the global (default-off) values:
+To change them for one project only, override them under that project — every other OpenCode group keeps inheriting the global values:
 
 ```yaml
 projects:
@@ -33,7 +33,6 @@ projects:
     workdir: /path/to/qttresearch
     allowedAgents: [claude, opencode]
     opencode:
-      nativeV2: true
       model: deepseek/deepseek-flash   # providerID/modelID; required for a new native session
       # streamText: true
 ```
@@ -131,4 +130,4 @@ bun build router.ts --target=bun --outfile=/tmp/feishuchannel-router-check.js
 git diff --check
 ```
 
-There is no Python test suite in this Bun/TypeScript project; `pytest` is not applicable. Keep every live feature flag **off** until the real multi-minute tool, native B/C insertion + queue order, authorization, forced SSE loss, and Feishu-visible final delivery/card acceptance scenarios pass in an explicitly isolated test route.
+There is no Python test suite in this Bun/TypeScript project; `pytest` is not applicable.

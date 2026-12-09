@@ -35,7 +35,7 @@ export interface TmuxCliDeps {
 
 export interface FactoryDeps {
   openCodeAdapter: OpenCodeAdapter | null
-  /** Set when `agents.opencode.nativeV2` is true: the server speaks OpenCode 2.4.x, so tasks use the v2 backend. */
+  /** From `agents.opencode.nativeV2` (default true): the server speaks OpenCode 2.4.x, so tasks use the v2 backend; false selects the 1.x backend. */
   openCodeV2?: OpenCodeV2TaskBackendOptions
   /** The router's per-workdir OpenCode session lookup/creation. */
   openCodeSessionFor?: (directory: string) => Promise<string>
