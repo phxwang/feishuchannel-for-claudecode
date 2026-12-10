@@ -38,6 +38,25 @@ describe('backends.codex.exec config', () => {
     expect(withHome.run).not.toThrow()
   })
 
+  test('workspaceRoot is optional and, when set, must be an absolute path outside home/state roots', () => {
+    expect(finalize({}).run().backends.codex?.exec?.workspaceRoot).toBeUndefined()
+    const ok = finalize({})
+    const ws = join(ok.home, 'codex-workspace')
+    const set = finalize({ workspaceRoot: ws })
+    expect(set.run().backends.codex?.exec?.workspaceRoot).toContain('/codex-workspace')
+    expect(finalize({ workspaceRoot: 'rel/ws' }).run).toThrow(/must be absolute/)
+    expect(finalize({ workspaceRoot: '/' }).run).toThrow(TaskServiceConfigError)
+    const f = finalize({})
+    const raw = taskServiceConfigSchema.parse({ enabled: true, dynamicWorkdirs: { roots: [join(f.dir, 'work')] }, backends: { codex: { exec: { workspaceRoot: f.dir } } } })
+    expect(() => finalizeTaskServiceConfig(raw, { projects: {}, allowedRoots: [join(f.dir, 'work')], stateDir: join(f.dir, 'state'), home: f.home })).toThrow(/contains/)
+  })
+
+  test('workspaceRoot may not be inside the router state directory', () => {
+    const f = finalize({})
+    const raw = taskServiceConfigSchema.parse({ enabled: true, dynamicWorkdirs: { roots: [join(f.dir, 'work')] }, backends: { codex: { exec: { workspaceRoot: join(f.dir, 'state', 'ws') } } } })
+    expect(() => finalizeTaskServiceConfig(raw, { projects: {}, allowedRoots: [join(f.dir, 'work')], stateDir: join(f.dir, 'state'), home: f.home })).toThrow(/state directory/)
+  })
+
   test('defaultCodexHome honors an absolute CODEX_HOME', () => {
     expect(defaultCodexHome('/h', { CODEX_HOME: '/srv/codex' })).toBe('/srv/codex')
     expect(defaultCodexHome('/h', { CODEX_HOME: 'relative' })).toBe('/h/.codex')

@@ -10,6 +10,7 @@ export const FAKE_CODEX = `#!/bin/bash
 H="$CODEX_HOME"
 printf '%s\\n' "$@" > "$H/last-args"
 env > "$H/last-env"
+pwd > "$H/last-cwd"
 cat > "$H/last-prompt"
 MODEL=default-model
 prev=""
@@ -29,6 +30,20 @@ case "$SC" in
     echo '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"{\\"answer\\":\\"ok\\"}"}}'
     echo '{"type":"turn.completed","usage":{}}'
     exit 0 ;;
+  write_artifact)
+    # A shell command saves a file to the task's artifact directory (writable workspace mode).
+    echo '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"save","status":"in_progress"}}'
+    printf 'artifact from %s' "$TH" > "$ROUTER_TASK_ARTIFACT_DIR/out.txt"
+    echo '{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"save","status":"completed"}}'
+    echo '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"{\\"answer\\":\\"saved\\"}"}}'
+    echo '{"type":"turn.completed","usage":{}}'
+    exit 0 ;;
+  command_then_usage_limit)
+    # A shell command ran (it may have written files or reached the network), then the usage limit ran out.
+    echo '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"curl","status":"in_progress"}}'
+    echo '{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"curl","status":"completed"}}'
+    echo '{"type":"turn.failed","error":{"message":"You'"'"'ve hit your usage limit. Try again later."}}'
+    exit 1 ;;
   fail)
     echo '{"type":"turn.failed","error":{"message":"model is not supported"}}'
     exit 1 ;;

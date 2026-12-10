@@ -96,6 +96,8 @@ export function attemptSummary(a: AttemptRecord) {
     ownerReleased: a.ownerReleased,
     effectiveModel: a.observations?.effectiveModel ?? null,
     webSearchCount: a.observations?.webSearchCount ?? null,
+    /** Retained artifact directory (codex/exec with a shared workspace), else null. Persisted with the owner. */
+    artifactDir: typeof a.owner.extra.artifactDir === 'string' ? a.owner.extra.artifactDir : null,
     startedAt: formatTimestamp(a.startedAtMs),
     endedAt: ts(a.endedAtMs),
   }

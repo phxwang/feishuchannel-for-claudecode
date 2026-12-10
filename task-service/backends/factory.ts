@@ -74,7 +74,7 @@ export function createTaskBackends(config: TaskServiceConfig, _paths: TaskServic
   }
   const exec = b.codex?.exec
   if (exec) {
-    out.push(new CodexExecBackend({ bin: deps.codexExecBin ?? 'codex', codexHome: exec.codexHome ?? defaultCodexHome(), search: exec.search, ignoreUserConfig: exec.ignoreUserConfig, log: deps.log }))
+    out.push(new CodexExecBackend({ bin: deps.codexExecBin ?? 'codex', codexHome: exec.codexHome ?? defaultCodexHome(), search: exec.search, ignoreUserConfig: exec.ignoreUserConfig, workspaceRoot: exec.workspaceRoot, log: deps.log }))
   }
   if (b.fake?.enabled) out.push(new FakeBackend())
   return out

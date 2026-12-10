@@ -72,7 +72,7 @@ export class BackendRegistry {
     const b = this.config.backends
     switch (c.kind) {
       case 'codex': return c.mode === 'exec'
-        ? { kind: 'codex', mode: 'exec', sandbox: 'read-only', webSearch: b.codex?.exec?.search ?? false, userConfig: b.codex?.exec?.ignoreUserConfig === false ? 'loaded' : 'ignored', dialogs: 'deny' }
+        ? codexExecPolicy(b.codex?.exec)
         : { kind: 'codex', sandbox: b.codex?.sandbox ?? 'workspace-write', dialogs: 'deny' }
       case 'claude': return { kind: 'claude', dialogs: 'deny' }
       case 'agy': return { kind: 'agy', permissionMode: b.agy?.permissionMode ?? null, dialogs: 'deny' }
@@ -83,5 +83,21 @@ export class BackendRegistry {
 
   cap(kind: BackendKind): number | undefined {
     return this.backendConfig(kind)?.maxConcurrentTasks
+  }
+}
+
+type CodexExecConfig = NonNullable<NonNullable<TaskServiceConfig['backends']['codex']>['exec']>
+
+/** Snapshot of the codex/exec execution policy: sandbox and network follow whether a shared workspace is set. */
+function codexExecPolicy(exec: CodexExecConfig | undefined): Record<string, unknown> {
+  const root = exec?.workspaceRoot ?? null
+  return {
+    kind: 'codex', mode: 'exec',
+    sandbox: root ? 'workspace-write' : 'read-only',
+    network: root ? 'unrestricted' : 'disabled',
+    ...(root ? { workspaceRoot: root } : {}),
+    webSearch: exec?.search ?? false,
+    userConfig: exec?.ignoreUserConfig === false ? 'loaded' : 'ignored',
+    dialogs: 'deny',
   }
 }

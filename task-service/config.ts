@@ -48,8 +48,9 @@ export const taskServiceConfigSchema = z.object({
       sandbox: z.enum(['read-only', 'workspace-write']).default('workspace-write'),
       maxConcurrentTasks: cap,
       /**
-       * `codex/exec`: one fresh `codex exec` process per task, read-only sandbox,
-       * private scratch dir. Present = enabled.
+       * `codex/exec`: one fresh `codex exec` process per task. Present = enabled.
+       * Without workspaceRoot: read-only sandbox in a private scratch dir.
+       * With workspaceRoot: writable shared workspace and unrestricted network.
        */
       exec: z.object({
         /**
@@ -61,6 +62,13 @@ export const taskServiceConfigSchema = z.object({
         search: z.boolean().default(true),
         /** Pass --ignore-user-config so $CODEX_HOME/config.toml (MCP servers, plugins) is never loaded. */
         ignoreUserConfig: z.boolean().default(true),
+        /**
+         * Persistent shared workspace (absolute). When set, codex runs there with the
+         * `web_workspace` permission profile (workspace writes + unrestricted network)
+         * and each attempt saves its artifacts under runs/<taskId>/<attemptId>/, kept
+         * after the task ends.
+         */
+        workspaceRoot: z.string().min(1).optional(),
       }).strict().optional(),
     }).strict().optional(),
     agy: z.object({
@@ -135,7 +143,7 @@ export function finalizeTaskServiceConfig(input: TaskServiceConfigInput, opts: F
     return canonicalPath(p)
   })
 
-  const backends = finalizeCodexExec(input.backends, home)
+  const backends = finalizeCodexExec(input.backends, home, { forbiddenInside, stateDir: canonicalPath(opts.stateDir) })
   return { ...input, backends, projects, dynamicWorkdirs: { ...dyn, roots: dynRoots, denyPaths } }
 }
 
@@ -144,7 +152,9 @@ export function defaultCodexHome(home: string = homedir(), env: NodeJS.ProcessEn
   return env.CODEX_HOME && isAbsolute(env.CODEX_HOME) ? env.CODEX_HOME : join(home, '.codex')
 }
 
-function finalizeCodexExec(backends: TaskServiceConfigInput['backends'], home: string): TaskServiceConfigInput['backends'] {
+interface RootRules { forbiddenInside: string[]; stateDir: string }
+
+function finalizeCodexExec(backends: TaskServiceConfigInput['backends'], home: string, rules: RootRules): TaskServiceConfigInput['backends'] {
   const exec = backends.codex?.exec
   if (!exec || !backends.codex) return backends
   const where = 'taskService.backends.codex.exec'
@@ -154,5 +164,18 @@ function finalizeCodexExec(backends: TaskServiceConfigInput['backends'], home: s
   if (!exec.ignoreUserConfig && (exec.codexHome === undefined || codexHome === canonicalPath(join(home, '.codex')))) {
     throw new TaskServiceConfigError(`${where}: ignoreUserConfig: false requires a dedicated codexHome (not ~/.codex), so the user's MCP servers and plugins are never loaded`)
   }
-  return { ...backends, codex: { ...backends.codex, exec: { ...exec, codexHome } } }
+  const workspaceRoot = exec.workspaceRoot === undefined ? undefined : checkWorkspaceRoot(exec.workspaceRoot, `${where}.workspaceRoot`, rules)
+  return { ...backends, codex: { ...backends.codex, exec: { ...exec, codexHome, ...(workspaceRoot ? { workspaceRoot } : {}) } } }
+}
+
+/** The shared workspace must not expose the router user's home, the router state or Claude's config. */
+function checkWorkspaceRoot(raw: string, where: string, rules: RootRules): string {
+  if (!isAbsolute(raw)) throw new TaskServiceConfigError(`${where}: "${raw}" must be absolute`)
+  const root = canonicalPath(raw)
+  if (root === '/') throw new TaskServiceConfigError(`${where}: "/" cannot be the workspace`)
+  for (const f of rules.forbiddenInside) {
+    if (isWithin(f, root)) throw new TaskServiceConfigError(`${where}: "${root}" contains ${f}, which is not allowed`)
+  }
+  if (isWithin(root, rules.stateDir)) throw new TaskServiceConfigError(`${where}: "${root}" is inside the router state directory ${rules.stateDir}`)
+  return root
 }

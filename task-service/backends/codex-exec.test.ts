@@ -65,7 +65,7 @@ describe('CodexExecBackend', () => {
     const { backend } = setup('complete')
     const caps = await backend.capabilities()
     expect(caps).toMatchObject({ kind: 'codex', mode: 'exec', available: true, permissionModes: ['backend_policy'] })
-    expect(caps.toolProfile).toEqual({ webSearch: true, sandbox: 'read-only', hostUserTools: false, outputSchema: true, reportsEffectiveModel: true })
+    expect(caps.toolProfile).toEqual({ webSearch: true, sandbox: 'read-only', network: 'disabled', hostUserTools: false, outputSchema: true, reportsEffectiveModel: true })
   })
 
   test('unavailable when the dedicated CODEX_HOME has no login', async () => {

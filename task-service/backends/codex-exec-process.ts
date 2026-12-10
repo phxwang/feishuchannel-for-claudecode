@@ -3,6 +3,7 @@
  * pid-reuse-safe liveness checks / process-group signalling.
  */
 import { spawnSync } from 'child_process'
+import { join } from 'path'
 
 export interface ExecArgsInput {
   workDir: string
@@ -10,14 +11,29 @@ export interface ExecArgsInput {
   outputSchemaPath: string | null
   search: boolean
   ignoreUserConfig: boolean
+  /** Shared writable workspace with unrestricted network (`web_workspace` profile) instead of the read-only sandbox. */
+  workspace?: boolean
 }
+
+/**
+ * Codex permission profile for the shared workspace: the built-in `:workspace`
+ * profile (writes to the --cd root and the system temp dir, protected
+ * subdirectories kept) plus unrestricted command networking. Never mixed with
+ * the legacy `--sandbox` flag.
+ */
+const WORKSPACE_PERMISSIONS = [
+  'default_permissions="web_workspace"',
+  'permissions.web_workspace.extends=":workspace"',
+  'permissions.web_workspace.network.enabled=true',
+  'features.network_proxy=false',
+] as const
 
 /** argv after the binary. The prompt is always read from stdin (`-`). */
 export function buildExecArgs(i: ExecArgsInput): string[] {
   return [
     ...(i.search ? ['--search'] : []),
     'exec', '--json', '--skip-git-repo-check',
-    '--sandbox', 'read-only',
+    ...(i.workspace ? WORKSPACE_PERMISSIONS.flatMap(c => ['-c', c]) : ['--sandbox', 'read-only']),
     ...(i.ignoreUserConfig ? ['--ignore-user-config'] : []),
     '--cd', i.workDir,
     ...(i.model ? ['--model', i.model] : []),
@@ -37,13 +53,24 @@ const PASSTHROUGH_ENV = [
  * Minimal environment. HOME points at a private per-attempt directory so CLI
  * tools do not resolve the router user's real home (~/.ssh, ~/.codex, state).
  */
-export function execEnv(codexHome: string, home: string, source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function execEnv(codexHome: string, home: string, source: NodeJS.ProcessEnv = process.env, artifactDir?: string): Record<string, string> {
   const env: Record<string, string> = {}
   for (const k of PASSTHROUGH_ENV) {
     const v = source[k]
     if (v !== undefined) env[k] = v
   }
-  return { ...env, HOME: home, CODEX_HOME: codexHome, NO_COLOR: '1' }
+  return { ...env, HOME: home, CODEX_HOME: codexHome, NO_COLOR: '1', ...(artifactDir ? { ROUTER_TASK_ARTIFACT_DIR: artifactDir } : {}) }
+}
+
+/** Router ids are [A-Za-z0-9_-]; anything else (`..`, `/`, spaces) could escape the workspace. */
+const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/
+
+/** `<root>/runs/<taskId>/<attemptId>`. Throws on an id that is not a plain path segment. */
+export function artifactDirFor(workspaceRoot: string, taskId: string, attemptId: string): string {
+  for (const id of [taskId, attemptId]) {
+    if (!SAFE_ID.test(id)) throw new Error(`unsafe task or attempt id for an artifact directory: ${JSON.stringify(id)}`)
+  }
+  return join(workspaceRoot, 'runs', taskId, attemptId)
 }
 
 /** Start time of `pid` as reported by ps; distinguishes a live owner from a reused pid. */
