@@ -15,15 +15,16 @@ const READ_ONLY_FAKE = { webSearch: false, sandbox: 'read-only', hostUserTools: 
 let h: Harness | undefined
 afterEach(() => { h?.service.stop(); h = undefined })
 
-function execHarness(scenario: string, clock?: ManualClock) {
+function execHarness(scenario: string, clock?: ManualClock, opts: { workspace?: boolean } = {}) {
   const dir = tempRoot()
   const fake = installFakeCodex(dir, scenario)
-  const backend = new CodexExecBackend({ bin: fake.bin, codexHome: fake.codexHome, search: true, ignoreUserConfig: true, pollMs: 20 })
+  const workspaceRoot = opts.workspace ? join(dir, 'codex-workspace') : undefined
+  const backend = new CodexExecBackend({ bin: fake.bin, codexHome: fake.codexHome, search: true, ignoreUserConfig: true, workspaceRoot, pollMs: 20 })
   h = makeHarness({
     dir, backends: [backend], clock,
-    config: { backends: { fake: { enabled: true, models: ['fake-a'] }, codex: { exec: { codexHome: fake.codexHome }, maxConcurrentTasks: 2 } } },
+    config: { backends: { fake: { enabled: true, models: ['fake-a'] }, codex: { exec: { codexHome: fake.codexHome, ...(workspaceRoot ? { workspaceRoot } : {}) }, maxConcurrentTasks: 2 } } },
   })
-  return { h, ...fake }
+  return { h, workspaceRoot, ...fake }
 }
 
 function execArgs(harness: Harness, over: Record<string, any> = {}) {
@@ -188,6 +189,45 @@ describe('codex/exec task lifecycle', () => {
     const { h } = execHarness('complete')
     const r = await h.call('router_task_prepare', execArgs(h, { permissionMode: 'broker' }))
     expect(r.ok).toBe(false)
+  })
+})
+
+describe('codex/exec with a shared workspace, through the task API', () => {
+  test('artifacts are reported per attempt and kept after the task closes', async () => {
+    const { h, workspaceRoot } = execHarness('write_artifact', undefined, { workspace: true })
+    const caps = await h.data('router_capabilities', {})
+    expect(caps.backends.find((b: any) => b.kind === 'codex' && b.mode === 'exec').toolProfile).toMatchObject({ sandbox: 'workspace-write', network: 'unrestricted' })
+    const task = await start(h, execArgs(h))
+    const q = await waitPhase(h, task.taskId, 'QUIESCENT')
+    expect(q.permissionPolicy).toMatchObject({ kind: 'codex', mode: 'exec', sandbox: 'workspace-write', network: 'unrestricted', workspaceRoot })
+    const result = await h.data('router_task_result', { taskId: task.taskId })
+    const attempt = result.executionAttempts[0]
+    expect(attempt.artifactDir).toBe(join(workspaceRoot!, 'runs', task.taskId, attempt.executionAttemptId))
+    expect(attempt).toMatchObject({ effectiveModel: 'gpt-6.2-sol', effectStatus: 'unknown' })
+    expect(result.turns[0].finalText).toBe('{"answer":"saved"}')
+
+    await h.data('router_task_close', { taskId: task.taskId, idempotencyKey: 'close-1', expectedControlVersion: q.controlVersion, expectedOwner: { executionId: q.owner.executionId, generation: q.owner.generation }, reason: 'done' })
+    const c = await waitPhase(h, task.taskId, 'CLOSED')
+    expect(c.cleanup.ownerReleased).toBe(true)
+    expect(existsSync(join(attempt.artifactDir, 'out.txt'))).toBe(true)
+  })
+
+  test('a quota failure after a command ran is not handed to the fallback as side-effect-free', async () => {
+    const { h } = execHarness('command_then_usage_limit', undefined, { workspace: true })
+    h.fake.script('fake-a', { events: [ended('{"answer":"from fallback"}')] })
+    h.fake.toolProfile = { ...READ_ONLY_FAKE }
+    const base = execArgs(h, { noSchema: true })
+    const args = { ...base, policy: { ...base.policy, fallback: { ...base.policy.fallback, enabled: true, maxSwitches: 1,
+      candidates: [{ kind: 'codex', mode: 'exec', model: 'gpt-6.2-sol', variant: null }, { kind: 'fake', mode: 'exec', model: 'fake-a', variant: null }],
+      triggerOn: [{ code: 'quota_exhausted', stage: 'clean_failure' }] } } }
+    const task = await start(h, args)
+    const c = await waitPhase(h, task.taskId, 'CLOSED', 5000)
+    expect(c.pendingAuthorization).toBeNull()
+    expect(c.fallbackState).toBe('blocked')
+    expect(c.selectedCandidateIndex).toBe(0)
+    const result = await h.data('router_task_result', { taskId: task.taskId })
+    expect(result.executionAttempts).toHaveLength(1)
+    expect(result.executionAttempts[0]).toMatchObject({ outcome: 'failed', effectStatus: 'unknown' })
   })
 })
 

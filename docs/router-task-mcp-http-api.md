@@ -310,7 +310,7 @@ Each turn has:
 - `process {exitCode, signal, controlledShutdown}`;
 - `evidence {backendSessionId, backendTurnId, transcriptPath}`.
 
-Each `executionAttempts[]` entry also has `effectiveModel` (the model the backend observed, currently only `codex/exec`; `null` = not reported, never the requested value echoed back) and `webSearchCount` (`null` when the backend does not count searches). The `turn.ended` event carries the same two fields for backends that report them.
+Each `executionAttempts[]` entry also has `effectiveModel` (the model the backend observed, currently only `codex/exec`; `null` = not reported, never the requested value echoed back) and `webSearchCount` (`null` when the backend does not count searches), and `artifactDir` (the retained per-attempt directory in a `codex/exec` shared workspace, else `null`). The `turn.ended` event carries the same two fields for backends that report them.
 
 `final` becomes `true` once the task is `CLOSED`.
 

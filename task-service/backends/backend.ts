@@ -42,6 +42,8 @@ export interface ToolProfile {
   webSearch: boolean
   /** Sandbox the router forces for model-generated commands ('none': the backend has no sandbox). */
   sandbox: 'read-only' | 'workspace-write' | 'none'
+  /** Network for model-generated commands, when the backend controls it ('disabled' by its sandbox, or 'unrestricted'). */
+  network?: 'disabled' | 'unrestricted'
   /** False when user-level MCP servers/plugins are not loaded. */
   hostUserTools: boolean
   /** Accepts `assignment.outputSchema`. */

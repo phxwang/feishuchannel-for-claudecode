@@ -2,21 +2,26 @@
  * Codex task backend in exec mode (`codex` / `exec`). Every execution attempt
  * is one fresh `codex exec --json` process:
  *
- * - read-only sandbox, prompt on stdin, model via `--model` (no session reuse,
- *   so the requested model always takes effect);
+ * - prompt on stdin, model via `--model` (no session reuse, so the requested
+ *   model always takes effect);
  * - a dedicated CODEX_HOME (auth only) and `--ignore-user-config`, so no user
  *   MCP servers or plugins are loaded; HOME is a private per-attempt dir;
- * - a private, empty scratch directory under the attempt's runDir as `--cd`;
+ * - without `workspaceRoot`: read-only sandbox, a private empty scratch dir
+ *   under the attempt's runDir as `--cd`;
+ * - with `workspaceRoot`: the `web_workspace` permission profile (workspace
+ *   writes, unrestricted network), `--cd <workspaceRoot>`, and an artifact dir
+ *   `runs/<taskId>/<attemptId>/` that is kept after release;
  * - optional live web search and `--output-schema`.
  *
  * stdout is written to `<runDir>/events.jsonl` and the pid to `<runDir>/pid.json`
  * right after spawn, so observe()/locate()/release() can re-attach after a
  * router restart, even one that happened before the engine persisted the pid.
  * The observed model is read from the thread's rollout (`turn_context.model`);
- * release() deletes that rollout and the scratch directories.
+ * release() deletes that rollout and the private scratch/HOME directories,
+ * never anything in the shared workspace.
  */
 import { spawn } from 'child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'fs'
+import { accessSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { explicitModel } from '../schema/primitives'
 import type {
@@ -25,13 +30,15 @@ import type {
 } from './backend'
 import { notSent } from './backend'
 import { CodexExecEventMapper, failureCodeOf, findRollout, readEffectiveModel } from './codex-exec-events'
-import { buildExecArgs, execEnv, isAlive, ownsGroup, settledIdentity, signalOwnedGroup, waitFor } from './codex-exec-process'
+import { artifactDirFor, buildExecArgs, execEnv, isAlive, ownsGroup, settledIdentity, signalOwnedGroup, waitFor } from './codex-exec-process'
 
 export interface CodexExecOptions {
   bin: string
   codexHome: string
   search: boolean
   ignoreUserConfig: boolean
+  /** Shared writable workspace (canonical, absolute). Unset = read-only scratch mode. */
+  workspaceRoot?: string
   /** Event file poll interval. Default 200 ms. */
   pollMs?: number
   /** How long to wait for the process to exit after codex reported the turn end. Default 5 s. */
@@ -55,7 +62,8 @@ const TRIGGERS: BackendCapabilities['fallback']['supportedFallbackTriggers'] = [
   { code: 'authentication_invalid', stage: 'before_delivery' },
   { code: 'startup_failed', stage: 'before_delivery' },
   // An expired or rejected login, a spent usage limit, or a 429 codex stopped retrying is only discovered
-  // after the prompt is sent. Safe to hand over: a read-only exec run never has effects outside its scratch dir.
+  // after the prompt is sent. Handed over only when turn.ended reports effects 'none' (decide() blocks the rest):
+  // always in read-only mode, and in workspace mode only when no tool ran.
   { code: 'authentication_invalid', stage: 'clean_failure' },
   { code: 'quota_exhausted', stage: 'clean_failure' },
   { code: 'rate_limited', stage: 'clean_failure' },
@@ -78,7 +86,27 @@ export class CodexExecBackend implements TaskBackend {
   }
 
   private toolProfile(): ToolProfile {
-    return { webSearch: this.opts.search, sandbox: 'read-only', hostUserTools: !this.opts.ignoreUserConfig, outputSchema: true, reportsEffectiveModel: true }
+    const writable = !!this.opts.workspaceRoot
+    return {
+      webSearch: this.opts.search,
+      sandbox: writable ? 'workspace-write' : 'read-only',
+      network: writable ? 'unrestricted' : 'disabled',
+      hostUserTools: !this.opts.ignoreUserConfig, outputSchema: true, reportsEffectiveModel: true,
+    }
+  }
+
+  /** The shared workspace root exists (created if needed) and the router user can write to it. */
+  private workspaceProblem(): NotSent | null {
+    const root = this.opts.workspaceRoot
+    if (!root) return null
+    try {
+      mkdirSync(root, { recursive: true })
+      accessSync(root, constants.W_OK | constants.X_OK)
+      if (!statSync(root).isDirectory()) throw new Error('not a directory')
+      return null
+    } catch (e) {
+      return notSent('startup_failed', `codex exec workspace ${root} is not a writable directory: ${errorText(e)}`)
+    }
   }
 
   private unavailable(): NotSent | null {
@@ -103,19 +131,25 @@ export class CodexExecBackend implements TaskBackend {
   }
 
   async preflight(_ctx: AttemptContext, _signal: AbortSignal): Promise<{ kind: 'ok' } | NotSent> {
-    return this.unavailable() ?? { kind: 'ok' }
+    return this.unavailable() ?? this.workspaceProblem() ?? { kind: 'ok' }
   }
 
   async open(ctx: AttemptContext, _signal: AbortSignal): Promise<OpenResult> {
     const prior = readPidFile(ctx.runDir)
     if (isAlive(prior.pid, prior.identity)) return notSent('startup_failed', `attempt ${ctx.executionAttemptId} already has a running codex exec process (${prior.pid})`, false)
     try {
-      const workDir = join(ctx.runDir, WORK_DIR)
+      const root = this.opts.workspaceRoot
       const homeDir = join(ctx.runDir, HOME_DIR)
-      for (const d of [workDir, homeDir]) {
+      // Private, disposable state lives in runDir; the shared workspace only holds artifacts.
+      const scratch = root ? [homeDir] : [join(ctx.runDir, WORK_DIR), homeDir]
+      for (const d of scratch) {
         rmSync(d, { recursive: true, force: true })
         mkdirSync(d, { recursive: true, mode: 0o700 })
       }
+      const workDir = root ?? join(ctx.runDir, WORK_DIR)
+      const artifactDir = root ? artifactDirFor(root, ctx.taskId, ctx.executionAttemptId) : null
+      // Never emptied: a retried open must not lose what an earlier submit already saved.
+      if (artifactDir) mkdirSync(artifactDir, { recursive: true, mode: 0o755 })
       const schemaPath = ctx.outputSchema ? join(ctx.runDir, SCHEMA_FILE) : null
       if (schemaPath) writeFileSync(schemaPath, JSON.stringify(ctx.outputSchema), { mode: 0o600 })
       return {
@@ -123,11 +157,11 @@ export class CodexExecBackend implements TaskBackend {
         handle: {
           backendSessionId: null, backendTurnId: `exec:${ctx.executionAttemptId}`,
           pid: null, pgid: null, processStartIdentity: null,
-          extra: { workDir, homeDir, schemaPath },
+          extra: { workDir, homeDir, schemaPath, ...(artifactDir ? { artifactDir } : {}) },
         },
       }
     } catch (e) {
-      return notSent('startup_failed', `could not prepare the exec scratch directory: ${errorText(e)}`)
+      return notSent('startup_failed', `could not prepare the exec directories: ${errorText(e)}`)
     }
   }
 
@@ -136,7 +170,10 @@ export class CodexExecBackend implements TaskBackend {
     const workDir = String(handle.extra.workDir ?? join(ctx.runDir, WORK_DIR))
     const homeDir = String(handle.extra.homeDir ?? join(ctx.runDir, HOME_DIR))
     const schemaPath = typeof handle.extra.schemaPath === 'string' ? handle.extra.schemaPath : null
-    const args = buildExecArgs({ workDir, model: explicitModel(ctx.candidate), outputSchemaPath: schemaPath, search: this.opts.search, ignoreUserConfig: this.opts.ignoreUserConfig })
+    const artifactDir = typeof handle.extra.artifactDir === 'string' ? handle.extra.artifactDir : undefined
+    const workspace = !!this.opts.workspaceRoot
+    const args = buildExecArgs({ workDir, model: explicitModel(ctx.candidate), outputSchemaPath: schemaPath, search: this.opts.search, ignoreUserConfig: this.opts.ignoreUserConfig, workspace })
+    const prompt = artifactDir ? artifactPreamble(workDir, artifactDir) + input.prompt : input.prompt
     const fds: number[] = []
     try {
       fds.push(openSync(join(ctx.runDir, EVENTS_FILE), 'w', 0o600))
@@ -146,7 +183,7 @@ export class CodexExecBackend implements TaskBackend {
       return notSent('startup_failed', `could not create exec run files: ${errorText(e)}`, false)
     }
     try {
-      const child = spawn(this.opts.bin, args, { cwd: workDir, env: execEnv(this.opts.codexHome, homeDir), detached: true, stdio: ['pipe', fds[0], fds[1]] })
+      const child = spawn(this.opts.bin, args, { cwd: workDir, env: execEnv(this.opts.codexHome, homeDir, process.env, artifactDir), detached: true, stdio: ['pipe', fds[0], fds[1]] })
       const started = await new Promise<{ ok: true } | { ok: false; detail: string }>(resolve => {
         child.once('spawn', () => resolve({ ok: true }))
         child.once('error', e => resolve({ ok: false, detail: errorText(e) }))
@@ -162,7 +199,7 @@ export class CodexExecBackend implements TaskBackend {
       // Durable before anything else can fail: recovery finds the process even if the engine never stored the pid.
       writeFileSync(join(ctx.runDir, PID_FILE), JSON.stringify({ pid, identity }), { mode: 0o600 })
       child.stdin?.on('error', () => { /* codex closed stdin early; its exit status tells the story */ })
-      child.stdin?.end(input.prompt)
+      child.stdin?.end(prompt)
       return { kind: 'accepted', handle: { ...handle, pid, pgid: pid, processStartIdentity: identity } }
     } finally {
       for (const fd of fds) closeSync(fd)
@@ -223,11 +260,19 @@ export class CodexExecBackend implements TaskBackend {
       protocol: { backendFinished: mapper.terminal !== null, activeToolCount: mapper.activeToolCount, stopReason },
       process: proc,
       ...(completed ? {} : { failureCode: failureCodeOf(codexMessage) }),
-      // Read-only sandbox and no user tools: a run cannot write outside its own scratch dirs. With the user's
-      // MCP servers loaded, any tool call may have had effects (a quota failure can come mid-turn).
-      effects: this.opts.ignoreUserConfig || mapper.toolCount === 0 ? 'none' : 'unknown',
+      effects: this.effects(mapper),
       observations,
     }
+  }
+
+  /**
+   * No tool ran: nothing can have changed. Read-only sandbox and no user tools: a run cannot write outside its
+   * own scratch dirs. Otherwise (user MCP servers loaded, or a writable workspace with network) any tool call may
+   * have had effects, so a failure after one is never treated as side-effect-free.
+   */
+  private effects(mapper: CodexExecEventMapper): 'none' | 'unknown' {
+    if (mapper.toolCount === 0) return 'none'
+    return this.opts.ignoreUserConfig && !this.opts.workspaceRoot ? 'none' : 'unknown'
   }
 
   async replyPermission(): Promise<'confirmed' | 'unknown'> {
@@ -255,7 +300,10 @@ export class CodexExecBackend implements TaskBackend {
     return { released: true, backgroundWorkSettled: true, detail: this.cleanup(ctx, handle) }
   }
 
-  /** Removes the scratch dirs and this thread's rollout; the event log in runDir is kept for audit. */
+  /**
+   * Removes the private scratch/HOME dirs in runDir and this thread's rollout; the event log in runDir is kept
+   * for audit. Never touches the shared workspace: the artifact dir and other tasks' files stay.
+   */
   private cleanup(ctx: AttemptContext, handle: BackendHandle): string {
     const notes: string[] = ['codex exec process stopped']
     for (const d of [WORK_DIR, HOME_DIR]) {
@@ -374,6 +422,16 @@ function stderrTail(runDir: string): string {
   } finally {
     closeSync(fd)
   }
+}
+
+/** Router-injected instructions (English): where this task's files go. */
+function artifactPreamble(workspaceRoot: string, artifactDir: string): string {
+  return [
+    `Working directory: ${workspaceRoot} (a workspace shared with other tasks; do not modify files outside your artifact directory).`,
+    `Artifact directory for this task: ${artifactDir} (also in $ROUTER_TASK_ARTIFACT_DIR).`,
+    'Save every file you download or produce for this task there; it is kept after the task ends. List the saved paths in your answer.',
+    '', '',
+  ].join('\n')
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
