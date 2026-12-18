@@ -22,7 +22,7 @@ export interface FakeScript {
 }
 
 export interface FakeLog {
-  submits: { taskId: string; attemptId: string; prompt: string }[]
+  submits: { taskId: string; attemptId: string; inputKind: 'text' | 'native_goal'; prompt: string }[]
   interrupts: string[]
   releases: string[]
   permissionReplies: { backendRequestId: string; decision: string }[]
@@ -91,10 +91,10 @@ export class FakeBackend implements TaskBackend {
     return { kind: 'opened', handle: { backendSessionId: `fake-session-${ctx.executionAttemptId}`, backendTurnId: `fake-turn-${ctx.turnId}`, pid: null, pgid: null, processStartIdentity: null, extra: {} } }
   }
 
-  async submit(ctx: AttemptContext, _h: BackendHandle, input: { prompt: string }): Promise<SubmitResult> {
+  async submit(ctx: AttemptContext, _h: BackendHandle, input: { inputKind: 'text' | 'native_goal'; prompt: string }): Promise<SubmitResult> {
     const s = this.scriptFor(ctx)
     const r = s.submit ?? 'accepted'
-    if (r === 'accepted' || r === 'pending' || r === 'unknown') this.log.submits.push({ taskId: ctx.taskId, attemptId: ctx.executionAttemptId, prompt: input.prompt })
+    if (r === 'accepted' || r === 'pending' || r === 'unknown') this.log.submits.push({ taskId: ctx.taskId, attemptId: ctx.executionAttemptId, inputKind: input.inputKind, prompt: input.prompt })
     if (r === 'accepted') return { kind: 'accepted' }
     if (r === 'pending') return { kind: 'pending' }
     if (r === 'unknown') return { kind: 'unknown', detail: 'scripted ack loss' }

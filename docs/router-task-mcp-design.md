@@ -843,7 +843,7 @@ Policy validation is pure and enforces every rule in spec §12.1:
 - Code/stage combinations must be in the allowed matrix (§12.2).
 - `run_timeout` is rejected.
 - Every candidate must be implemented. If any `{code, stage}` pair is enabled, every candidate it could apply to must advertise that trigger and stage. Otherwise prepare fails with `FALLBACK_POLICY_INVALID` or `UNSUPPORTED_CAPABILITY`.
-- `native_goal` requires `nativeGoal` on every candidate. Only the Claude tmux backend advertises it (its profile reads goal verdicts, §11.7), so any other candidate in the chain rejects the task.
+- `native_goal` requires `nativeGoal` on every candidate, or only on the primary when the assignment sets `nativeGoalFallback: "text"` (the others then get the condition as text, `core/effective-input.ts`). Only the Claude tmux backend advertises it (its profile reads goal verdicts, §11.7), so without that opt-in any other candidate in the chain rejects the task.
 - `fallbackPlanSha256 = sha256(JCS(policy.fallback))`.
 
 The chat-level `fallback:` block in agents.yaml has **no effect** on tasks. A task with fallback disabled never switches, even when chat fallback is enabled globally (spec §12.8).

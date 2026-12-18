@@ -2,6 +2,7 @@
 import type { BackendCapabilities } from '../backends/backend'
 import { DomainError } from '../errors'
 import { jcsSha256 } from '../jcs'
+import type { InputKind } from '../model'
 import type { FallbackPolicy, TaskPolicy, TriggerCode, TriggerRule, TriggerStage } from '../schema/policy'
 import { sameCandidate, type Candidate } from '../schema/primitives'
 
@@ -73,14 +74,15 @@ function validateShape(f: FallbackPolicy, backend: Candidate): void {
   }
 }
 
-function validateCapabilities(policy: TaskPolicy, inputKind: 'text' | 'native_goal', caps: (BackendCapabilities | undefined)[]): void {
+function validateCapabilities(policy: TaskPolicy, inputKind: InputKind, caps: (BackendCapabilities | undefined)[], goalTextFallback = false): void {
   const f = policy.fallback
   caps.forEach((c, i) => {
     if (!c || c.availabilityReason === 'not_implemented') throw unsupported('Candidate backend/mode is not implemented.', { candidateIndex: i })
     if (!c.permissionModes.includes(policy.permissionMode)) {
       throw unsupported(`Candidate does not support permissionMode ${policy.permissionMode}.`, { candidateIndex: i })
     }
-    if (inputKind === 'native_goal' && !c.fallback.nativeGoal) throw unsupported('Candidate does not support native_goal input.', { candidateIndex: i })
+    // The primary must run the goal natively; with the opt-in a fallback may take the condition as text.
+    if (inputKind === 'native_goal' && !c.fallback.nativeGoal && !(goalTextFallback && i > 0)) throw unsupported('Candidate does not support native_goal input.', { candidateIndex: i })
     if (policy.inputMode === 'same_primary' && !c.features.samePrimaryTurns) throw unsupported('Candidate does not support same_primary input.', { candidateIndex: i })
     if (f.sameOwnerReset.enabled && !c.fallback.sameOwnerResetRecovery) throw unsupported('Candidate does not support same-owner reset recovery.', { candidateIndex: i })
   })
@@ -98,7 +100,7 @@ function validateCapabilities(policy: TaskPolicy, inputKind: 'text' | 'native_go
   }
 }
 
-export function validateTaskPolicy(policy: TaskPolicy, backend: Candidate, inputKind: 'text' | 'native_goal', caps: (BackendCapabilities | undefined)[]): void {
+export function validateTaskPolicy(policy: TaskPolicy, backend: Candidate, inputKind: InputKind, caps: (BackendCapabilities | undefined)[], goalTextFallback = false): void {
   validateShape(policy.fallback, backend)
-  validateCapabilities(policy, inputKind, caps)
+  validateCapabilities(policy, inputKind, caps, goalTextFallback)
 }

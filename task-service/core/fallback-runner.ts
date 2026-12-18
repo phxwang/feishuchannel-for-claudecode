@@ -126,7 +126,7 @@ function planNextAttempt(engine: Engine, task: TaskRecord, prev: AttemptRecord, 
   const res = engine.deps.committer.commit(task.taskId, t => {
     if (t.currentExecutionAttemptId !== prev.executionAttemptId) return null
     const next = newAttempt(t, toIndex, {
-      ordinal: t.executionAttemptCount, generation: t.owner.generation + 1, inputSha256: t.assignment.promptSha256,
+      ordinal: t.executionAttemptCount, generation: t.owner.generation + 1,
       triggerCode: o.triggerOverride ?? prev.failure?.code ?? null, evidenceDigest: jcsSha256({ prev: prev.executionAttemptId, failure: prev.failure }),
       isStartupRetry: o.isStartupRetry, now: o.now,
     })
@@ -142,7 +142,7 @@ function planNextAttempt(engine: Engine, task: TaskRecord, prev: AttemptRecord, 
       fallbackState: 'pending',
     }
     const planned = attemptEvent('fallback.planned', next, turn.turnId, {
-      executionAttemptId: next.executionAttemptId, candidateIndex: toIndex, backend: next.backend, inputSha256: next.inputSha256,
+      executionAttemptId: next.executionAttemptId, candidateIndex: toIndex, backend: next.backend, inputKind: next.inputKind, inputSha256: next.inputSha256,
       isStartupRetry: o.isStartupRetry, delayMs: o.delayMs,
     })
     const events = [...o.preEvents, planned]
@@ -214,7 +214,7 @@ export function requestAuthorization(engine: Engine, taskId: string, attemptId: 
       triggerCode: (trigger as PendingAuthorization['triggerCode']),
       evidenceDigest: a.evidenceDigest ?? jcsSha256({ detail }),
       checkpointSha256: null,
-      effectiveInputSha256: t.assignment.promptSha256,
+      effectiveInputSha256: a.inputSha256,
       nonce: newId('nonce'),
       expiresAtMs: now + lifetime,
       requiredBusinessChecks: ['live_authority', 'stop_switch', 'scope_lease'],

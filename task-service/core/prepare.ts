@@ -12,6 +12,7 @@ import { LIMITS, type PrepareArgs } from '../schema/tools'
 import type { TaskStore } from '../store/task-store'
 import type { Clock } from '../time'
 import { taskEvent, type Committer } from './commit'
+import { goalAsText, planGoalTextInput } from './effective-input'
 import { NO_OWNER } from './records'
 import { resourceUris, toSnapshot } from './snapshot'
 
@@ -34,11 +35,15 @@ const TEXT_GOAL_COMMAND = /^\s*\/goal(\s|$)/
 function validateGoalInput(args: PrepareArgs): void {
   const p = args.assignment.prompt
   if (args.assignment.inputKind !== 'native_goal') {
+    if (args.assignment.nativeGoalFallback) throw new DomainError('INVALID_REQUEST', 'nativeGoalFallback applies only to inputKind "native_goal".')
     if (TEXT_GOAL_COMMAND.test(p)) throw new DomainError('INVALID_REQUEST', 'A /goal command must be submitted with inputKind "native_goal", not as text.')
     return
   }
   if (!p.startsWith('/goal ') || /[\r\n]/.test(p) || Buffer.byteLength(p.slice(6), 'utf8') > LIMITS.goalCapsuleMaxBytes || !p.slice(6).trim()) {
     throw new DomainError('INVALID_REQUEST', 'native_goal input must be "/goal <single-line capsule>" with at most 900 bytes.')
+  }
+  if (args.assignment.nativeGoalFallback && TEXT_GOAL_COMMAND.test(goalAsText(p))) {
+    throw new DomainError('INVALID_REQUEST', 'With nativeGoalFallback the goal condition is sent as text, so it must not itself be a /goal command.')
   }
 }
 
@@ -86,7 +91,7 @@ export function prepareTask(deps: PrepareDeps, args: PrepareArgs, caps: (Backend
   if (args.policy.permissionMode !== 'broker' && args.policy.permissionMode !== 'backend_policy') {
     throw new DomainError('INVALID_REQUEST', 'Unsupported permissionMode.')
   }
-  validateTaskPolicy(args.policy, args.backend, args.assignment.inputKind, caps)
+  validateTaskPolicy(args.policy, args.backend, args.assignment.inputKind, caps, args.assignment.nativeGoalFallback === 'text')
   validateOutputSchema(args, caps)
   validateSandboxOrder(args, caps)
 
@@ -94,6 +99,7 @@ export function prepareTask(deps: PrepareDeps, args: PrepareArgs, caps: (Backend
   const planSha = fallbackPlanSha256(args.policy.fallback)
   const assignment = {
     inputKind: args.assignment.inputKind,
+    ...(args.assignment.nativeGoalFallback ? { nativeGoalFallback: args.assignment.nativeGoalFallback } : {}),
     promptSha256,
     contractSha256: args.assignment.contractSha256,
     metadata: args.assignment.metadata ?? {},
@@ -128,6 +134,7 @@ export function prepareTask(deps: PrepareDeps, args: PrepareArgs, caps: (Backend
     workdir: resolved.identity,
     backend: args.backend,
     assignment,
+    goalTextInput: args.assignment.nativeGoalFallback ? planGoalTextInput(args.assignment.prompt, caps) : null,
     policy: args.policy,
     fallbackPlanSha256: planSha,
     permissionPolicy: registry.permissionPolicy(args.backend, args.policy.permissionMode),

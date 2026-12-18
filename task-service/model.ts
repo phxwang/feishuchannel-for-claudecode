@@ -100,6 +100,8 @@ export interface TaskIntent {
   graceSeconds: number | null
 }
 
+export type InputKind = 'text' | 'native_goal'
+
 export interface TaskRecord {
   taskId: string
   clientId: string
@@ -110,7 +112,9 @@ export interface TaskRecord {
   workdirSource: 'project' | 'dynamic'
   workdir: WorkdirIdentity
   backend: Candidate
-  assignment: { inputKind: 'text' | 'native_goal'; promptSha256: string; contractSha256: string; metadata: Record<string, string>; outputSchema?: Record<string, unknown> }
+  assignment: { inputKind: InputKind; nativeGoalFallback?: 'text'; promptSha256: string; contractSha256: string; metadata: Record<string, string>; outputSchema?: Record<string, unknown> }
+  /** Candidates that receive the goal condition as text (core/effective-input.ts); null or absent = none. */
+  goalTextInput?: { candidateIndexes: number[]; promptSha256: string } | null
   policy: TaskPolicy
   fallbackPlanSha256: string
   permissionPolicy: Record<string, unknown> | null
@@ -172,6 +176,8 @@ export interface AttemptRecord {
   triggerCode: string | null
   evidenceDigest: string | null
   inputSha256: string
+  /** Kind of input this candidate receives; absent on records written before this field existed. */
+  inputKind?: InputKind
   isStartupRetry: boolean
   delivery: AttemptDelivery
   effectStatus: 'none' | 'partial' | 'unknown'

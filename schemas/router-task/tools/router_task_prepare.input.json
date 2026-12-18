@@ -97,6 +97,10 @@
             "native_goal"
           ]
         },
+        "nativeGoalFallback": {
+          "type": "string",
+          "const": "text"
+        },
         "prompt": {
           "type": "string"
         },

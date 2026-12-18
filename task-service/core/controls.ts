@@ -91,7 +91,7 @@ export function startTask(engine: Engine, a: { taskId: string; expectedControlVe
   const exp = checkGrant(t, a.authorization, now)
   capacityCheck(engine, t)
   committer.commit(t.taskId, cur => {
-    const attempt = newAttempt(cur, 0, { ordinal: 0, generation: 0, inputSha256: cur.assignment.promptSha256, triggerCode: null, evidenceDigest: null, isStartupRetry: false, now })
+    const attempt = newAttempt(cur, 0, { ordinal: 0, generation: 0, triggerCode: null, evidenceDigest: null, isStartupRetry: false, now })
     const turn = newTurn(cur, attempt, '')
     const grant: Grant = {
       kind: 'start', revision: a.authorization.revision, expiresAtMs: exp, promptSha256: a.authorization.promptSha256,

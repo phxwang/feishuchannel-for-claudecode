@@ -49,6 +49,8 @@ const outputSchema = z.record(z.string(), z.unknown())
 
 export const assignmentSchema = z.object({
   inputKind: z.enum(['text', 'native_goal']),
+  /** native_goal only: fallback candidates without native goals get the goal condition as text. */
+  nativeGoalFallback: z.literal('text').optional(),
   prompt,
   contractSha256: sha256,
   metadata: tagMap(128).optional(),

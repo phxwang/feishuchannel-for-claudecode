@@ -86,6 +86,8 @@ export function attemptSummary(a: AttemptRecord) {
     triggerCode: a.triggerCode,
     evidenceDigest: a.evidenceDigest,
     isStartupRetry: a.isStartupRetry,
+    inputKind: a.inputKind ?? null,
+    inputSha256: a.inputSha256,
     delivery: a.delivery,
     effectStatus: a.effectStatus,
     state: a.state,

@@ -185,6 +185,7 @@ Creates a `PREPARED` task with a frozen assignment and policy. **Nothing runs, a
 | `workdir` | string ≤ 4096 | Absolute path |
 | `backend` | candidate | Must equal `policy.fallback.candidates[0]` |
 | `assignment.inputKind` | `text` \| `native_goal` | §5.3 |
+| `assignment.nativeGoalFallback` | `"text"`, optional | `native_goal` only: fallback candidates without native goals get the goal condition as text (§5.3). Part of the frozen task content |
 | `assignment.prompt` | string | 1 B – 256 KiB. A text prompt that starts with `/goal` is refused (use `native_goal`) |
 | `assignment.contractSha256` | sha256 | Digest of *your* acceptance contract. Opaque to the router and echoed for audit |
 | `assignment.outputSchema` | object, optional | JSON Schema (`"type": "object"`, ≤64 KiB) for the final message. Only accepted when every candidate's `toolProfile.outputSchema` is true (today `codex/exec`); otherwise `UNSUPPORTED_CAPABILITY`. Part of the frozen task content |
@@ -310,7 +311,7 @@ Each turn has:
 - `process {exitCode, signal, controlledShutdown}`;
 - `evidence {backendSessionId, backendTurnId, transcriptPath}`.
 
-Each `executionAttempts[]` entry also has `effectiveModel` (the model the backend observed, currently only `codex/exec`; `null` = not reported, never the requested value echoed back) and `webSearchCount` (`null` when the backend does not count searches), and `artifactDir` (the retained per-attempt directory in a `codex/exec` shared workspace, else `null`). The `turn.ended` event carries the same two fields for backends that report them.
+Each `executionAttempts[]` entry has `inputKind` (`null` on attempts recorded before this field existed) and `inputSha256`: the input that candidate receives. It also has `effectiveModel` (the model the backend observed, currently only `codex/exec`; `null` = not reported, never the requested value echoed back) and `webSearchCount` (`null` when the backend does not count searches), and `artifactDir` (the retained per-attempt directory in a `codex/exec` shared workspace, else `null`). The `turn.ended` event carries the same two fields for backends that report them.
 
 `final` becomes `true` once the task is `CLOSED`.
 
@@ -367,8 +368,13 @@ Reserved for multi-turn tasks. It currently returns `UNSUPPORTED_CAPABILITY`.
 
 ### 5.3 Native `/goal` (Claude)
 - Send `assignment.inputKind: "native_goal"` with `prompt: "/goal <single-line condition, ≤ 900 bytes>"`.
-- Only candidates with `nativeGoal: true` qualify (today `claude/tmux`). Every candidate in the fallback chain must support it.
-- The task stays `ACTIVE` across all of the goal's self-continued turns. It ends `completed` only when Claude reports the goal achieved, and cancelling clears the goal.
+- Only candidates with `nativeGoal: true` qualify (today `claude/tmux`). By default every candidate in the fallback chain must support it.
+- **Text fallback:** with `assignment.nativeGoalFallback: "text"` only the primary must support native goals. Each fallback candidate that does not is sent the goal condition as ordinary text: the prompt with `/goal ` stripped and surrounding whitespace trimmed, nothing added. Goal-capable fallbacks still get the `/goal`.
+  - The text candidate sees only that condition (≤ 900 bytes), so write it to stand on its own, e.g. by naming a task file in the workdir.
+  - **`completed` then means something weaker:** the agent finished its turn, not that the goal was achieved. Check `executionAttempts[].inputKind` of the last attempt.
+  - Authorizations still carry the SHA-256 of the original `/goal …` prompt, also for a switch. A transition's `effectiveInputSha256` is the digest of the text actually sent.
+  - It does not add triggers: an unmet or cleared goal is not a reason to switch.
+- On a native candidate the task stays `ACTIVE` across all of the goal's self-continued turns. It ends `completed` only when Claude reports the goal achieved, and cancelling clears the goal.
 
 ### 5.4 Auth-failed fallback (Writer3 / Hermes)
 1. `router_capabilities`: `claude/tmux` must list `authentication_invalid` at the stages you will use, and the fallback candidate must be `available`.
