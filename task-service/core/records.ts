@@ -2,11 +2,12 @@
 import { newId } from '../ids'
 import type { AttemptRecord, ExecutionOutcome, Owner, TaskRecord, TurnRecord } from '../model'
 import type { Candidate } from '../schema/primitives'
+import { effectiveInput } from './effective-input'
 
 export const NO_OWNER: Owner = { state: 'none', executionId: null, generation: 0, backendSessionId: null, pid: null, processStartIdentity: null }
 
 export function newAttempt(task: TaskRecord, candidateIndex: number, opts: {
-  ordinal: number; generation: number; inputSha256: string; triggerCode: string | null; evidenceDigest: string | null; isStartupRetry: boolean; now: number
+  ordinal: number; generation: number; triggerCode: string | null; evidenceDigest: string | null; isStartupRetry: boolean; now: number
 }): AttemptRecord {
   const backend: Candidate = task.policy.fallback.candidates[candidateIndex]
   return {
@@ -19,7 +20,7 @@ export function newAttempt(task: TaskRecord, candidateIndex: number, opts: {
     generation: opts.generation,
     triggerCode: opts.triggerCode,
     evidenceDigest: opts.evidenceDigest,
-    inputSha256: opts.inputSha256,
+    ...effectiveInput(task, candidateIndex),
     isStartupRetry: opts.isStartupRetry,
     delivery: 'not_sent',
     effectStatus: 'none',

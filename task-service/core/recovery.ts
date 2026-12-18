@@ -73,7 +73,7 @@ export async function reconcileTask(engine: Engine, task: TaskRecord): Promise<v
       const ended: AttemptRecord = { ...attempt, state: 'skipped', outcome: 'not_started', ownerReleased: true, endedAtMs: now,
         failure: { code: 'other', stage: null, detail: 'router restarted before dispatch', evidenceDigest: null } }
       const next = newAttempt(t, attempt.candidateIndex, {
-        ordinal: t.executionAttemptCount, generation: t.owner.generation + 1, inputSha256: t.assignment.promptSha256,
+        ordinal: t.executionAttemptCount, generation: t.owner.generation + 1,
         triggerCode: 'recovery_restart', evidenceDigest: null, isStartupRetry: attempt.isStartupRetry, now,
       })
       const nextTurn = newTurn(t, next, '')

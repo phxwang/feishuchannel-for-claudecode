@@ -12,6 +12,7 @@ import type { ClassifiedFailure } from '../fallback/decide'
 import type { AttemptRecord, TaskRecord, TurnRecord } from '../model'
 import type { TaskStore } from '../store/task-store'
 import type { Clock } from '../time'
+import { effectiveSubmission } from './effective-input'
 import { attemptEvent, taskEvent, type Committer } from './commit'
 import { applyBackendEvent, type Runtime } from './observe'
 import { ownerFor } from './records'
@@ -182,7 +183,7 @@ export class Engine implements TimerHost {
       return {
         task: { ...t, owner: ownerFor(next, 'starting'), actualBackend: next.backend, selectedCandidateIndex: next.candidateIndex },
         attempts: [next], control: true,
-        events: [attemptEvent('execution_attempt.started', next, turn.turnId, { backend: next.backend, isStartupRetry: next.isStartupRetry, inputSha256: next.inputSha256 })],
+        events: [attemptEvent('execution_attempt.started', next, turn.turnId, { backend: next.backend, isStartupRetry: next.isStartupRetry, inputKind: next.inputKind, inputSha256: next.inputSha256 })],
       }
     })
     if (!started) return
@@ -231,7 +232,7 @@ export class Engine implements TimerHost {
 
     const prompt = store.getPrompt(task.taskId) ?? ''
     const handle = this.handleOf(attempt, store.getTurn(turn.turnId))
-    const submitted = await backend.submit(ctx, handle, { inputKind: task.assignment.inputKind, prompt }, abort.signal)
+    const submitted = await backend.submit(ctx, handle, effectiveSubmission(task, attempt.candidateIndex, prompt), abort.signal)
       .catch(e => ({ kind: 'unknown' as const, detail: `submit threw: ${e instanceof Error ? e.message : String(e)}` }))
 
     if (submitted.kind === 'not_sent') {
