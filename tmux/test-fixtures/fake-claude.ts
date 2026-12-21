@@ -141,6 +141,9 @@ process.stdin.on('data', (chunk: string) => {
     } else if (text === '/model') {
       record({ type: 'system', subtype: 'local_command', content: '<command-name>/model</command-name>' })
       record({ type: 'system', subtype: 'local_command', content: '<local-command-stdout>Kept model as `Opus`</local-command-stdout>' })
+    } else if (text === '/think') {
+      // Real Claude Code: an unknown slash command starts no turn and runs no Stop hook.
+      record({ type: 'system', subtype: 'informational', level: 'warning', content: 'Unknown command: /think' })
     } else {
       record({ type: 'user', message: { role: 'user', content: text } })
       record({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: `ECHO: ${text}` }] } })

@@ -71,12 +71,28 @@ function extractLocalCommandOutput(value: unknown): string | null {
 }
 
 /**
+ * Claude Code rejects a slash command it doesn't know (e.g. `/think`) without
+ * starting a turn, recording only `{type:'system', subtype:'informational',
+ * content:'Unknown command: /think'}`. No Stop hook follows, so this record
+ * is the only sign the input is finished. Returns the notice text, or null.
+ */
+const UNKNOWN_COMMAND_PREFIX = 'Unknown command: /'
+function extractUnknownCommandNotice(parsed: TranscriptLine): string | null {
+  if (parsed?.type !== 'system' || parsed.subtype !== 'informational') return null
+  const content = typeof parsed.content === 'string' ? parsed.content.trim() : ''
+  return content.startsWith(UNKNOWN_COMMAND_PREFIX) ? content : null
+}
+
+/**
  * True for the record a local-only slash command leaves when it finishes
  * (`/model` → "Kept model as X", `/cost` …): no assistant turn and no Stop
  * hook follow it. Both recorded shapes count — a `system/local_command` line
  * or a `user` line wrapping the `<local-command-stdout|stderr>` tag.
  */
 export function isLocalCommandResultLine(line: string): boolean {
+  if (line.includes(UNKNOWN_COMMAND_PREFIX)) {
+    try { if (extractUnknownCommandNotice(JSON.parse(line))) return true } catch { return false }
+  }
   if (!line.includes('local-command-std')) return false
   let parsed: TranscriptLine
   try { parsed = JSON.parse(line) } catch { return false }
@@ -122,6 +138,8 @@ export function parseAssistantTextLines(lines: string[]): string[] {
     if (!line.trim()) continue
     let parsed: TranscriptLine
     try { parsed = JSON.parse(line) } catch { continue }
+    const unknownNotice = extractUnknownCommandNotice(parsed)
+    if (unknownNotice) { out.push(unknownNotice); continue }
     if (parsed.type === 'system' && parsed.subtype === 'local_command') {
       const stdout = extractLocalCommandOutput(parsed.content)
       if (stdout) out.push(stdout)

@@ -7,7 +7,7 @@ import { mkdtempSync, realpathSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { TmuxCliManager } from './manager'
-import { claudeProfile, isInterruptLine, isLocalCommandResultLine } from './profiles/claude'
+import { claudeProfile, isInterruptLine, isLocalCommandResultLine, parseAssistantTextLines } from './profiles/claude'
 import type { TmuxCliProfile } from './profile'
 
 const FAKE = join(import.meta.dir, 'test-fixtures', 'fake-claude.ts')
@@ -48,6 +48,21 @@ describe('isLocalCommandResultLine', () => {
     expect(isLocalCommandResultLine(JSON.stringify({ type: 'assistant', message: { content: '<local-command-stdout>x</local-command-stdout>' } }))).toBe(false)
     expect(isLocalCommandResultLine('{"type":"system","subtype":"local_command","content":"<local-command-stdout>')).toBe(false)
   })
+  test('matches the record Claude Code writes when it rejects an unknown slash command', () => {
+    const unknown = { type: 'system', subtype: 'informational', level: 'warning', content: 'Unknown command: /think' }
+    expect(isLocalCommandResultLine(JSON.stringify(unknown))).toBe(true)
+  })
+  test('ignores other informational records and prose that mentions an unknown command', () => {
+    expect(isLocalCommandResultLine(JSON.stringify({ type: 'system', subtype: 'informational', content: 'Compacted conversation' }))).toBe(false)
+    expect(isLocalCommandResultLine(JSON.stringify({ type: 'assistant', message: { content: 'Unknown command: /think' } }))).toBe(false)
+  })
+})
+
+describe('parseAssistantTextLines unknown command', () => {
+  test('surfaces the rejection text so the caller sees why no turn ran', () => {
+    const line = JSON.stringify({ type: 'system', subtype: 'informational', level: 'warning', content: 'Unknown command: /think' })
+    expect(parseAssistantTextLines([line])).toEqual(['Unknown command: /think'])
+  })
 })
 
 describe('isInterruptLine', () => {
@@ -87,6 +102,15 @@ describe('TmuxCliManager + Claude profile (fake claude in real tmux)', () => {
     expect(Date.now() - startedAt).toBeLessThan(15_000)
     expect(m.isBusy(workdir)).toBe(false)
     // The next message goes through normally.
+    expect(await m.sendAndAwaitReply(workdir, 'hello')).toBe('ECHO: hello')
+  }, 30_000)
+
+  test('an unknown slash command reports the rejection instead of hanging the wait', async () => {
+    const { m, workdir } = setup()
+    const startedAt = Date.now()
+    expect(await m.sendAndAwaitReply(workdir, '/think')).toBe('Unknown command: /think')
+    expect(Date.now() - startedAt).toBeLessThan(15_000)
+    expect(m.isBusy(workdir)).toBe(false)
     expect(await m.sendAndAwaitReply(workdir, 'hello')).toBe('ECHO: hello')
   }, 30_000)
 
