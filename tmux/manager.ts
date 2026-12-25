@@ -172,6 +172,23 @@ export function matchStoppedOwner(ownerTexts: string[], lastUserInput: string | 
 const NO_TURN_IDLE_MS = 20_000
 /** Transcript quiet time after a local slash command's recorded result before its wait ends (see TmuxCliProfile.isLocalCommandResult). */
 const LOCAL_COMMAND_QUIET_MS = 3_000
+/** How often a pending dialog answer re-checks that its session still exists. */
+const DIALOG_ABANDON_POLL_MS = 1_000
+/** Internal: the dialog's session was killed before anyone answered. */
+const DIALOG_ABANDONED = Symbol('dialog-abandoned')
+
+/**
+ * Resolves with the caller's answer, or with DIALOG_ABANDONED once
+ * `abandoned()` turns true: an unanswered menu must not keep a wait alive
+ * after its session is gone (the idle reaper, /restart …).
+ */
+async function answerUnlessAbandoned(answer: Promise<number>, abandoned: () => boolean): Promise<number | typeof DIALOG_ABANDONED> {
+  let timer: ReturnType<typeof setInterval> | undefined
+  const watch = new Promise<typeof DIALOG_ABANDONED>(resolve => {
+    timer = setInterval(() => { if (abandoned()) resolve(DIALOG_ABANDONED) }, DIALOG_ABANDON_POLL_MS)
+  })
+  try { return await Promise.race([answer, watch]) } finally { clearInterval(timer) }
+}
 
 export class TmuxCliManager {
   readonly profile: TmuxCliProfile
@@ -793,8 +810,8 @@ export class TmuxCliManager {
         const rawPane = await this.capturePane(name)
         const dialog = onDialog ? profile.parseDialog(stripAnsi(rawPane)) : null
         if (dialog && onDialog) {
-          const keepWaiting = await this.handleDialog(workdir, name, dialog, onDialog, owner.opts.onTabSwitched)
-          if (!keepWaiting) { ended('dialog_ended'); return }
+          const keepWaiting = await this.handleDialog(workdir, name, dialog, onDialog, owner.opts.onTabSwitched, sessionKilled)
+          if (!keepWaiting) { ended(sessionKilled() ? 'session_killed' : 'dialog_ended'); return }
           // The click can take any amount of time — give the chosen action a
           // fresh window to run.
           deadline = Date.now() + this.replyTimeoutMs
@@ -819,13 +836,17 @@ export class TmuxCliManager {
    * false when the whole reply wait should end (timeout, cancellation, or
    * the session vanished), true to keep collecting.
    */
-  private async handleDialog(workdir: string, name: string, dialog: Dialog, onDialog: DialogHandler, onTabSwitched?: TabSwitchedHandler): Promise<boolean> {
+  private async handleDialog(workdir: string, name: string, dialog: Dialog, onDialog: DialogHandler, onTabSwitched?: TabSwitchedHandler, abandoned: () => boolean = () => false): Promise<boolean> {
     let currentDialog = dialog
     while (true) {
       this.dbg(`${this.tag()}: ${workdir} is showing a dialog ("${currentDialog.question}"), asking caller for a choice`)
       // Paced by a human — keep the session from being reaped as idle.
       this.lastUsedAt.set(workdir, Date.now())
-      const chosenNumber = await onDialog(currentDialog)
+      const chosenNumber = await answerUnlessAbandoned(onDialog(currentDialog), abandoned)
+      if (chosenNumber === DIALOG_ABANDONED) {
+        this.dbg(`${this.tag()}: ${workdir}'s session was killed while its dialog waited for an answer — ending the wait`)
+        return false
+      }
       this.lastUsedAt.set(workdir, Date.now())
       if (chosenNumber === DIALOG_ESCAPE_CHOICE) {
         if (await this.hasSession(name)) await runTmux(['send-keys', '-t', name, 'Escape'])

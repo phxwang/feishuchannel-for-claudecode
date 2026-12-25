@@ -229,6 +229,15 @@ export class SharedTmuxBackend implements TaskBackend {
   private onDialog(ctx: AttemptContext, run: Run, dialog: Dialog, push: (e: BackendEvent) => void): Promise<number> {
     // Handed off: the next router answers this menu. Never answer it from here too (no settle: the wait just stops).
     if (run.handedOff) return new Promise<number>(() => {})
+    // Interrupted (cancel, permission timeout …): nobody will answer a menu
+    // opened from now on — the task is sealed and interrupt() already ran its
+    // one pass over the pending menus. Leaving it open would block the reply
+    // wait forever, so release() could never confirm the turn ended.
+    if (run.interrupted) {
+      const deny = findDenyOption(dialog)
+      push({ type: 'tool', toolCallId: `dlg${++run.dialogSeq}`, name: 'permission', status: 'failed', detail: `dismissed after interrupt: ${describeDialog(dialog)}` })
+      return Promise.resolve(deny ? Number(deny.number) : DIALOG_ESCAPE_CHOICE)
+    }
     if (ctx.permissionMode !== 'broker') {
       const deny = findDenyOption(dialog)
       push({ type: 'tool', toolCallId: `dlg${++run.dialogSeq}`, name: 'permission', status: 'failed', detail: `denied by backend_policy: ${describeDialog(dialog)}` })

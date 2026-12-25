@@ -105,6 +105,23 @@ describe('TmuxCliManager + Claude profile (fake claude in real tmux)', () => {
     expect(await m.sendAndAwaitReply(workdir, 'hello')).toBe('ECHO: hello')
   }, 30_000)
 
+  test('a dialog nobody answers does not outlive its session: killing it ends the wait', async () => {
+    const { m, workdir } = setup()
+    const ends: string[] = []
+    let asked!: () => void
+    const dialogShown = new Promise<void>(r => { asked = r })
+    const reply = m.sendAndAwaitReply(workdir, 'ask ls', {
+      onDialog: () => { asked(); return new Promise<number>(() => {}) },  // never answered
+      onWaitEnded: reason => { ends.push(reason) },
+    }).catch(() => '')
+    await dialogShown
+    const killedAt = Date.now()
+    await m.killSession(workdir)
+    await reply
+    expect(Date.now() - killedAt).toBeLessThan(5_000)
+    expect(ends).toEqual(['session_killed'])
+  }, 30_000)
+
   test('an unknown slash command reports the rejection instead of hanging the wait', async () => {
     const { m, workdir } = setup()
     const startedAt = Date.now()

@@ -257,6 +257,25 @@ describe('SharedTmuxBackend (stub manager)', () => {
     expect(end.outcome).toBe('cancelled')
   })
 
+  test('a menu that opens after the interrupt is dismissed at once, so the wait ends and release succeeds', async () => {
+    // Production: a permission timeout interrupted the run, then a subagent's
+    // queued WebFetch opened a second menu that nobody would ever answer.
+    const choices: number[] = []
+    let secondMenu!: () => Promise<void>
+    const { manager, escapes } = stubManager(opts => new Promise(r => {
+      secondMenu = async () => { choices.push(await opts.onDialog!(menu)); opts.onWaitEnded?.('interrupted'); r('') }
+    }))
+    const b = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
+    const c = ctx({ executionAttemptId: 'xatt_menu_after_interrupt' })
+    const h = (await b.open(c) as any).handle
+    await b.submit(c, h, { inputKind: 'text', prompt: 'hi' })
+    await b.interrupt(c, h)
+    void secondMenu()
+    expect((await b.release(c, h, 1_000)).released).toBe(true)
+    expect(choices).toEqual([3])
+    expect(escapes).toEqual(['/w'])
+  })
+
   test('repeated interrupts press Escape once: a second Esc would open the CLI\'s Rewind menu', async () => {
     let finish!: () => void
     const { manager, escapes } = stubManager(opts => new Promise(r => { finish = () => { opts.onWaitEnded?.('interrupted'); r('') } }))
