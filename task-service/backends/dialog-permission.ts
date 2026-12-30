@@ -14,13 +14,22 @@ export interface PermissionPair {
 
 const ALLOW_RE = /^\s*(yes|allow|approve|run|proceed|accept|continue)\b/i
 /** Wording that turns an allow into a standing grant — never a one-shot allow. */
-const STANDING_RE = /\b(always|every|all|session|remember|permanent(ly)?|future|ask again|from now on)\b/i
+const STANDING_RE = /\b(always|every|all|session|remember|permanent(ly)?|future|ask again|from now on|auto[- ]mode)\b/i
 const DENY_RE = /^\s*(no|deny|reject|cancel|decline|skip|abort)\b/i
 
-/** Stable id for "this exact menu": question plus numbered labels, so a redraw keeps the id. */
+const DIALOG_ID_PREFIX = 'dlg:'
+
+/** Whether a request id came from a tmux menu; a pane shows only one menu at a time. */
+export const isDialogRequestId = (id: string): boolean => id.startsWith(DIALOG_ID_PREFIX)
+
+/**
+ * Stable id for "this exact menu": context, question and numbered labels, so a
+ * redraw keeps the id. The context matters: the question is usually the
+ * generic "Do you want to proceed?", identical for every command.
+ */
 export function dialogRequestId(dialog: Dialog): string {
-  const text = [dialog.kind, dialog.question, ...dialog.options.map(o => `${o.number}. ${o.label}`)].join('\n')
-  return `dlg:${createHash('sha256').update(text).digest('hex').slice(0, 32)}`
+  const text = [dialog.kind, dialog.context ?? '', dialog.question, ...dialog.options.map(o => `${o.number}. ${o.label}`)].join('\n')
+  return `${DIALOG_ID_PREFIX}${createHash('sha256').update(text).digest('hex').slice(0, 32)}`
 }
 
 export function findDenyOption(dialog: Dialog): DialogOption | null {
@@ -36,7 +45,8 @@ export function permissionPair(dialog: Dialog): PermissionPair | null {
   return allows.length === 1 && deny ? { allow: allows[0], deny } : null
 }
 
-/** One-line description for the permission record (the engine redacts it again). */
+/** What the client sees: the question and options, then what is being asked for (the engine redacts and bounds it). */
 export function describeDialog(dialog: Dialog): string {
-  return `${dialog.question} [${dialog.options.map(o => `${o.number}. ${o.label}`).join(' | ')}]`
+  const menu = `${dialog.question} [${dialog.options.map(o => `${o.number}. ${o.label}`).join(' | ')}]`
+  return dialog.context ? `${menu}\n${dialog.context}` : menu
 }

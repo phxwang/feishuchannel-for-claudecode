@@ -479,6 +479,19 @@ describe('parseDialogOptions', () => {
     expect(Math.max(...lines.map(l => l.length))).toBeLessThanOrEqual(301)
   })
 
+  test('says so when earlier lines of the box were dropped', () => {
+    const box = (n: number) => ['────────', ' Bash command', ...Array.from({ length: n }, (_, i) => ` │ line ${i}`), ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', ''].join('\n')
+    const cut = parseDialogOptions(box(40))!.context!.split('\n')
+    expect(cut).toHaveLength(12)
+    expect(cut[0]).toBe('… [earlier lines omitted]')
+    expect(parseDialogOptions(box(11))!.context).not.toContain('omitted')
+  })
+
+  test('a blank line inside a box with a solid top rule does not hide what is above it', () => {
+    const text = ['⏺ earlier reply', '────────', ' Bash command', '', ' rm -rf build', '', ' echo done', '', ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', ''].join('\n')
+    expect(parseDialogOptions(text)!.context).toBe('Bash command\nrm -rf build\necho done')
+  })
+
   test('no context when nothing sits above the question', () => {
     expect(parseDialogOptions(['Pick one:', '1. Yes', '2. No', ''].join('\n'))!.context).toBeUndefined()
   })
