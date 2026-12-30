@@ -64,25 +64,33 @@ const TRANSCRIPT_MARKER_RE = /^\s*[⏺⎿✻❯]/
 /** Bounds on dialog context so a huge command can't flood the card; the lines nearest the question are kept. */
 const MAX_CONTEXT_LINES = 12
 const MAX_CONTEXT_LINE_CHARS = 300
+const CONTEXT_OMITTED_MARKER = '… [earlier lines omitted]'
 
 /**
  * Lines of the dialog box above its question line, top to bottom: walks up,
  * skipping blank lines right above the question and dashed in-box dividers,
- * and stops at the box's edge — a blank line, the solid top rule, or a line
- * from the conversation transcript.
+ * and stops at the box's edge — the solid top rule, a line from the
+ * conversation transcript, or (only when the box has no top rule) a blank
+ * line. A context over the line limit starts with a marker saying so.
  */
 function dialogContextAbove(lines: readonly string[], questionIdx: number): string | undefined {
+  const edge = lines.slice(0, questionIdx).findLast(l => SOLID_RULE_RE.test(l) || TRANSCRIPT_MARKER_RE.test(l))
+  const hasTopRule = edge !== undefined && SOLID_RULE_RE.test(edge)
   const collected: string[] = []
   let i = questionIdx - 1
   while (i >= 0 && lines[i].trim() === '') i--
-  for (; i >= 0 && collected.length < MAX_CONTEXT_LINES; i--) {
+  for (; i >= 0 && collected.length <= MAX_CONTEXT_LINES; i--) {
     const line = lines[i]
-    if (line.trim() === '' || SOLID_RULE_RE.test(line) || TRANSCRIPT_MARKER_RE.test(line)) break
+    if ((line.trim() === '' && !hasTopRule) || SOLID_RULE_RE.test(line) || TRANSCRIPT_MARKER_RE.test(line)) break
     if (DIVIDER_LINE_RE.test(line)) continue
     const text = line.trim().replace(/^│\s?/, '').trim()
     collected.push(text.length > MAX_CONTEXT_LINE_CHARS ? `${text.slice(0, MAX_CONTEXT_LINE_CHARS)}…` : text)
   }
-  return collected.length > 0 ? collected.reverse().join('\n') : undefined
+  if (collected.length === 0) return undefined
+  const kept = collected.length > MAX_CONTEXT_LINES
+    ? [...collected.slice(0, MAX_CONTEXT_LINES - 1), CONTEXT_OMITTED_MARKER]
+    : collected
+  return kept.toReversed().join('\n')
 }
 
 const escapeForCharClass = (s: string) => s.replace(/[\\\]^-]/g, '\\$&')

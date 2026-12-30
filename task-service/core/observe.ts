@@ -4,6 +4,7 @@
  */
 import { safeSummary } from '../../adapters/opencode/presentation'
 import type { BackendCapabilities, BackendEvent } from '../backends/backend'
+import { isDialogRequestId } from '../backends/dialog-permission'
 import type { ClassifiedFailure } from '../fallback/decide'
 import { newId } from '../ids'
 import { sha256Hex } from '../jcs'
@@ -14,6 +15,7 @@ import { attemptEvent } from './commit'
 import { recordPermissionResult } from './controls'
 import type { Engine } from './engine'
 import { interruptedOutcome, requestFinalize } from './finalize'
+import { permissionText } from './permission-text'
 import type { TextStreams } from './text'
 
 export interface Runtime {
@@ -86,7 +88,7 @@ export function applyBackendEvent(engine: Engine, taskId: string, rt: Runtime, e
         task: touch(t, now),
         attempts: [{ ...a, effectStatus: a.effectStatus === 'none' ? 'unknown' as const : a.effectStatus }],
         events: [attemptEvent(`tool.${ev.status}`, a, rt.turnId, {
-          toolCallId: ev.toolCallId, name: ev.name, status: ev.status, ...(ev.detail ? { detail: safeSummary(ev.detail) } : {}),
+          toolCallId: ev.toolCallId, name: ev.name, status: ev.status, ...(ev.detail ? { detail: ev.name === 'permission' ? permissionText(ev.detail) : safeSummary(ev.detail) } : {}),
         })],
       }))
       return false
@@ -114,7 +116,7 @@ export function applyBackendEvent(engine: Engine, taskId: string, rt: Runtime, e
     case 'interaction.required':
       engine.commitForAttempt(taskId, rt.attemptId, (t, a) => ({
         task: { ...t, phase: t.phase === 'ACTIVE' || t.phase === 'STARTING' ? 'WAITING_INPUT' as const : t.phase },
-        events: [attemptEvent('interaction.required', a, rt.turnId, { detail: safeSummary(ev.detail) })],
+        events: [attemptEvent('interaction.required', a, rt.turnId, { detail: permissionText(ev.detail) })],
       }))
       return false
 
@@ -161,7 +163,7 @@ function onPermissionRequested(engine: Engine, taskId: string, rt: Runtime, ev: 
     }))
     return
   }
-  const known = task.permissions.find(p => p.backendRequestId === ev.backendRequestId && p.turnId === rt.turnId && p.state !== 'expired')
+  const known = task.permissions.findLast(p => p.backendRequestId === ev.backendRequestId && p.turnId === rt.turnId && p.state !== 'expired')
   // First re-raise after a planned restart of a prompt that was open at the handoff (consumed either way):
   // re-send a decision the client made that was never confirmed as applied. Only once — an identical
   // prompt later in the turn shares the id (it hashes the menu text) and is never answered for the client.
@@ -171,7 +173,15 @@ function onPermissionRequested(engine: Engine, taskId: string, rt: Runtime, ev: 
     return
   }
   engine.commitForAttempt(taskId, rt.attemptId, (t, a) => {
-    if (t.permissions.some(p => p.backendRequestId === ev.backendRequestId && p.turnId === rt.turnId && p.state !== 'expired')) return null
+    // A menu id hashes the menu text, so once answered the same id can be a new, identical menu.
+    const isMenu = isDialogRequestId(ev.backendRequestId)
+    const alreadyRaised = (p: PermissionRecord) => p.backendRequestId === ev.backendRequestId && p.turnId === rt.turnId
+      && (isMenu ? p.state === 'pending' || p.state === 'decided' : p.state !== 'expired')
+    if (t.permissions.some(alreadyRaised)) return null
+    // Any other menu still open in the ledger is gone from the pane; left open, it would time the task out.
+    const isStale = (p: PermissionRecord) => isMenu && isDialogRequestId(p.backendRequestId) && p.turnId === rt.turnId
+      && (p.state === 'pending' || p.state === 'decided' || p.state === 'unresolved_unknown')
+    const stale = t.permissions.filter(isStale)
     const rec: PermissionRecord = {
       permissionRequestId: newId('perm'),
       backendRequestId: ev.backendRequestId,
@@ -181,7 +191,7 @@ function onPermissionRequested(engine: Engine, taskId: string, rt: Runtime, ev: 
       generation: t.owner.generation,
       toolCallId: ev.toolCallId,
       toolName: safeSummary(ev.toolName),
-      description: safeSummary(ev.description),
+      description: permissionText(ev.description),
       options: [{ optionId: 'allow_once', kind: 'allow_once' }, { optionId: 'deny_once', kind: 'deny_once' }],
       expiresAtMs: now + t.policy.permissionTimeoutSeconds * 1000,
       state: 'pending',
@@ -190,9 +200,11 @@ function onPermissionRequested(engine: Engine, taskId: string, rt: Runtime, ev: 
     }
     const phase = t.phase === 'ACTIVE' || t.phase === 'STARTING' ? 'WAITING_PERMISSION' as const : t.phase
     return {
-      task: { ...touch(t, now), phase, permissions: [...t.permissions, rec] },
+      task: { ...touch(t, now), phase, permissions: [...t.permissions.map(p => (isStale(p) ? { ...p, state: 'expired' as const } : p)), rec] },
       control: true,
-      events: [attemptEvent('permission.requested', a, rt.turnId, {
+      events: [...stale.map(p => attemptEvent('permission.resolved', a, rt.turnId, {
+        permissionRequestId: p.permissionRequestId, decision: p.decision, backendConfirmed: p.backendConfirmed, cleared: true,
+      })), attemptEvent('permission.requested', a, rt.turnId, {
         permissionRequestId: rec.permissionRequestId, toolCallId: rec.toolCallId, toolName: rec.toolName,
         description: rec.description, options: rec.options, expiresAt: new Date(rec.expiresAtMs).toISOString(),
       })],

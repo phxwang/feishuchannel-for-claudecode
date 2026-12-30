@@ -297,7 +297,7 @@ Event types:
 
 A normal run produces: `task.prepared → task.starting → execution_attempt.started → owner.established → turn.accepted → text.delta… → turn.ended`, after which the phase is `QUIESCENT`.
 
-`permission.requested` data: `{permissionRequestId, toolCallId, toolName, description, options: [{optionId: "allow_once"}, {optionId: "deny_once"}], expiresAt}`.
+`permission.requested` data: `{permissionRequestId, toolCallId, toolName, description, options: [{optionId: "allow_once"}, {optionId: "deny_once"}], expiresAt}`. For tmux backends, `description` is multi-line: the question and its options, then the tool and command awaiting approval. Secrets are redacted, and text over 8192 characters ends in `… [truncated]`.
 
 ### 4.8 `router_task_result`
 `{taskId, afterTurnId?, afterExecutionAttemptId?}` → `{taskId, phase, controlVersion, final, executionOutcome, turns[], executionAttempts[], evidence, cleanup, businessAcceptance: "not_evaluated", lastSeq, nextAfterTurnId, hasMore}`.

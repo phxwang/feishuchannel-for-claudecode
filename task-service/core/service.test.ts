@@ -187,6 +187,71 @@ describe('permissions', () => {
   })
 })
 
+describe('permission details', () => {
+  const command = `Bash command\ncp -r src/*_test_* "${'d'.repeat(150)}"`
+
+  test('the full command reaches the client in the task and the event', async () => {
+    h = makeHarness()
+    h.fake.script('fake-a', { events: [
+      { type: 'delivery', status: 'accepted' },
+      { type: 'permission.requested', backendRequestId: 'req-1', toolCallId: null, toolName: 'permission', description: command },
+    ], hang: true })
+    const { task } = await startTask(h)
+    const w = await waitPhase(h, task.taskId, 'WAITING_PERMISSION')
+    expect(w.permissions[0].description).toBe(command)
+    const page = await h.data('router_events_read', { taskId: task.taskId, afterSeq: 0 })
+    expect(page.events.find((e: any) => e.type === 'permission.requested').data.description).toBe(command)
+  })
+
+  test('interaction.required and a denied prompt carry it too', async () => {
+    h = makeHarness()
+    h.fake.script('fake-a', { events: [
+      { type: 'delivery', status: 'accepted' },
+      { type: 'tool', toolCallId: 'dlg1', name: 'permission', status: 'failed', detail: command },
+      { type: 'interaction.required', detail: command },
+    ], hang: true })
+    const { task } = await startTask(h)
+    await waitPhase(h, task.taskId, 'WAITING_INPUT')
+    const page = await h.data('router_events_read', { taskId: task.taskId, afterSeq: 0 })
+    for (const type of ['tool.failed', 'interaction.required']) {
+      expect(page.events.find((e: any) => e.type === type).data.detail).toBe(command)
+    }
+  })
+})
+
+describe('one tmux menu on screen at a time', () => {
+  const ask = (id: string) => ({ type: 'permission.requested' as const, backendRequestId: id, toolCallId: null, toolName: 'permission', description: id })
+
+  test('a new menu supersedes a stale pending one, which can then no longer time the task out', async () => {
+    h = makeHarness()
+    h.fake.script('fake-a', { events: [{ type: 'delivery', status: 'accepted' }, ask('dlg:old'), ask('dlg:new')], hang: true })
+    const { task } = await startTask(h)
+    await waitFor(() => h.store.getTask(task.taskId)!.permissions.length === 2 || undefined)
+    expect(h.store.getTask(task.taskId)!.permissions.map(p => p.state)).toEqual(['expired', 'pending'])
+    expect(eventTypes(h, task.taskId).filter(t => t === 'permission.resolved')).toHaveLength(1)
+  })
+
+  test('other backends may have several requests open at once', async () => {
+    h = makeHarness()
+    h.fake.script('fake-a', { events: [{ type: 'delivery', status: 'accepted' }, ask('per_1'), ask('per_2')], hang: true })
+    const { task } = await startTask(h)
+    await waitFor(() => h.store.getTask(task.taskId)!.permissions.length === 2 || undefined)
+    expect(h.store.getTask(task.taskId)!.permissions.map(p => p.state)).toEqual(['pending', 'pending'])
+  })
+
+  test('the same menu shown again after it was resolved is asked again', async () => {
+    h = makeHarness()
+    h.fake.script('fake-a', { events: [
+      { type: 'delivery', status: 'accepted' }, ask('dlg:1'), { type: 'permission.cleared', backendRequestId: 'dlg:1' }, ask('dlg:1'), ask('dlg:1'),
+    ], hang: true })
+    const { task } = await startTask(h)
+    await waitFor(() => h.store.getTask(task.taskId)!.permissions.length === 2 || undefined)
+    await Bun.sleep(100)
+    expect(h.store.getTask(task.taskId)!.permissions.map(p => p.state)).toEqual(['resolved', 'pending'])
+    expect(h.store.getTask(task.taskId)!.phase).toBe('WAITING_PERMISSION')
+  })
+})
+
 describe('cancel and seal', () => {
   test('cancel interrupts the exact owner and closes as cancelled', async () => {
     h = makeHarness()
