@@ -726,7 +726,7 @@ export class TmuxCliManager {
           const before = goal
           goal = nextGoalState(goal, goalSignal)
           // The verdict lands after that turn's Stop already fired: leaving the
-          // goal (achieved, cleared, Esc) ends the turn just like a stop.
+          // goal (achieved, failed, cleared, Esc) ends the turn just like a stop.
           if (goalLeftActive(before, goal)) sawTurnEnd = true
         }
         if (profile.isUserTurnStart?.(line)) {

@@ -91,8 +91,8 @@ describe('SharedTmuxBackend (stub manager)', () => {
       expect(r.end.protocol.backendFinished).toBe(true)
     })
 
-    test('a turn that ended without the goal achieved (cleared, interrupted, never set) is a failure', async () => {
-      for (const goal of ['cleared', 'interrupted', 'none'] as const) {
+    test('a turn that ended without the goal achieved (failed, cleared, interrupted, never set) is a failure', async () => {
+      for (const goal of ['failed', 'cleared', 'interrupted', 'none'] as const) {
         const r = await goalRun({ reason: 'stop', goal })
         expect(r.end.outcome).toBe('failed')
         expect(r.end.protocol.backendFinished).toBe(false)
@@ -131,8 +131,8 @@ describe('SharedTmuxBackend (stub manager)', () => {
       expect(lines).toEqual(['/goal clear'])
     })
 
-    test('an achieved or already-cleared goal is not touched on release', async () => {
-      for (const goal of ['achieved', 'cleared'] as const) {
+    test('an achieved, failed or already-cleared goal is not touched on release', async () => {
+      for (const goal of ['achieved', 'failed', 'cleared'] as const) {
         const { manager, escapes, lines } = stubManager(async opts => { opts.onWaitEnded?.('stop', { goal }); return '' }, false, true)
         const b = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
         const c = ctx({ executionAttemptId: `xatt_goal_rel_${goal}` })
