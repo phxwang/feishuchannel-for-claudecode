@@ -312,13 +312,13 @@ export class SharedTmuxBackend implements TaskBackend {
   }
 
   /**
-   * After a goal run ended without its goal achieved or cleared (timeout,
+   * After a goal run ended with its goal neither achieved, failed nor cleared (timeout,
    * dropped dialog, denied tool, Esc …), the goal is still armed in the CLI
    * and would keep driving turns on the shared session. Disarm it: Escape,
    * then `/goal clear` — unless another caller is already using the session.
    */
   private async disarmGoal(run: Run): Promise<string> {
-    if (!run.goalInput || run.goalCleared || run.goal === 'achieved' || run.goal === 'cleared') return ''
+    if (!run.goalInput || run.goalCleared || DISARMED_GOALS.has(run.goal)) return ''
     if (this.o.manager.isBusy(run.workdir)) return '; goal may still be armed: the session is busy with another caller'
     run.goalCleared = true
     try {
@@ -486,10 +486,13 @@ function newRun(workdir: string, prompt: string, goalInput: boolean): Run {
   }
 }
 
+/** Goal states in which the CLI has no goal armed any more, so there is nothing to clear. */
+const DISARMED_GOALS: ReadonlySet<GoalState> = new Set(['achieved', 'failed', 'cleared'])
+
 /** The turn's end, from how the reply wait ended. */
 function turnEnded(run: Run, reply: string): BackendEvent {
   // Only a real end of turn is a completion; giving up (session killed by /restart, timeout, idle, dropped dialog) is not.
-  // A /goal task is complete only once its goal is achieved (cleared, interrupted or never set is not).
+  // A /goal task is complete only once its goal is achieved (failed, cleared, interrupted or never set is not).
   const turnStopped = run.endReason !== null && COMPLETED_REASONS.has(run.endReason)
   const goalMissed = run.goalInput && run.goal !== 'achieved'
   const finishedTurn = turnStopped && !goalMissed

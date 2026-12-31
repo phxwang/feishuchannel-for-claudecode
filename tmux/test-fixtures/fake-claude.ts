@@ -16,7 +16,13 @@
  *              finished local command.
  *   /goal hold <condition>
  *              a goal that stays active: one unmet turn, then idle
- *   /goal clear  clears an active goal (goal_status met+sentinel, like Claude)
+ *   /goal fail <condition>
+ *              a goal Claude gives up on: one turn, then a goal_status with
+ *              met:false, failed:true
+ *   /goal vanish <condition>
+ *              a goal that ends after one turn without recording a verdict
+ *   /goal clear  clears an active goal (goal_status met+sentinel, like Claude);
+ *              with none active it only answers "No goal set"
  *   slow <ms> <text>
  *              a turn that streams "STEP 1: <text>", then after <ms> ms
  *              "STEP 2: <text>" and Stops
@@ -49,16 +55,21 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const goalStatus = (fields: Record<string, unknown>) => record({ type: 'attachment', attachment: { type: 'goal_status', condition: 'c', ...fields } })
 let goalActive = false
 
-async function goalTurns(turns: number, hold: boolean) {
+type GoalEnding = 'met' | 'hold' | 'fail' | 'vanish'
+
+async function goalTurns(turns: number, ending: GoalEnding) {
   await sleep(3_500)
   for (let i = 1; i <= turns && goalActive; i++) {
     record({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: `WORK ${i}` }] } })
     writeFileSync(stopSignal, String(Date.now()))
     await sleep(700)
     if (!goalActive) return
-    const met = !hold && i === turns
-    goalStatus(met ? { met: true, reason: 'done' } : { met: false })
-    if (met) goalActive = false
+    const last = i === turns
+    if (last && ending === 'vanish') { goalActive = false; return }
+    const met = last && ending === 'met'
+    const failed = last && ending === 'fail'
+    goalStatus(met ? { met: true, reason: 'done' } : failed ? { met: false, failed: true, reason: 'impossible' } : { met: false })
+    if (met || failed) goalActive = false
   }
 }
 
@@ -68,7 +79,8 @@ function startGoal(text: string) {
   record({ type: 'user', message: { role: 'user', content: `<local-command-stdout>Goal set: ${text.slice(6)}</local-command-stdout>` } })
   goalActive = true
   const turns = /^\/goal turns=(\d+)/.exec(text)
-  void goalTurns(turns ? Number(turns[1]) : 1, !turns)
+  const ending = /^\/goal (fail|vanish) /.exec(text)?.[1] as GoalEnding | undefined
+  void goalTurns(turns ? Number(turns[1]) : 1, turns ? 'met' : ending ?? 'hold')
 }
 
 let hanging = false
@@ -177,8 +189,8 @@ process.stdin.on('data', (chunk: string) => {
     }
     if (text === '/goal clear') {
       if (goalActive) goalStatus({ met: true, sentinel: true })
+      record({ type: 'system', subtype: 'local_command', content: `<local-command-stdout>${goalActive ? 'Goal cleared: c' : 'No goal set'}</local-command-stdout>` })
       goalActive = false
-      record({ type: 'system', subtype: 'local_command', content: '<local-command-stdout>Goal cleared: c</local-command-stdout>' })
     } else if (text.startsWith('/goal ')) {
       startGoal(text)
     } else if (text.startsWith('hang ')) {

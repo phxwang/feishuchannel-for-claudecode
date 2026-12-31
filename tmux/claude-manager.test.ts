@@ -153,6 +153,26 @@ describe('TmuxCliManager + Claude profile (fake claude in real tmux)', () => {
     expect(ends).toEqual([{ reason: 'stop', goal: 'cleared' }])
   }, 40_000)
 
+  test('a goal Claude gives up on ends the wait as failed instead of hanging it', async () => {
+    const { m, workdir } = setup()
+    const ends: { reason: string; goal?: string }[] = []
+    const reply = await m.sendAndAwaitReply(workdir, '/goal fail impossible', { onWaitEnded: (reason, info) => { ends.push({ reason, goal: info?.goal }) } })
+    expect(reply).toBe('Goal set: fail impossible\n\nWORK 1')
+    expect(ends).toEqual([{ reason: 'stop', goal: 'failed' }])
+    expect(m.isBusy(workdir)).toBe(false)
+  }, 20_000)
+
+  test('clearing a goal that already ended unnoticed ("No goal set") still ends the wait', async () => {
+    const { m, workdir } = setup()
+    const ends: { reason: string; goal?: string }[] = []
+    const done = m.sendAndAwaitReply(workdir, '/goal vanish x', { onWaitEnded: (reason, info) => { ends.push({ reason, goal: info?.goal }) } })
+    await new Promise(r => setTimeout(r, 6_000))
+    expect(ends).toEqual([])
+    expect(await m.sendLine(workdir, '/goal clear')).toBe(true)
+    await done
+    expect(ends).toEqual([{ reason: 'stop', goal: 'cleared' }])
+  }, 20_000)
+
   test('a message longer than tmux\'s command-length limit is still delivered intact', async () => {
     // tmux rejects a set-buffer argument past ~16 KB with "command too long";
     // long task bodies must reach the pane via stdin instead.

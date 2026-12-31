@@ -789,8 +789,9 @@ Owner decisions (2026-11-22):
 - **Native goal (Claude tmux).** The rule follows the Hermes Writer broker's (`inv-code-writer-broker2`) and was verified live against Claude Code 2.1.330. The broker reads pane markers. The router reads the structured `goal_status` transcript attachment instead (`tmux/profiles/claude-goal.ts`):
   - `met:false, sentinel:true` is goal set.
   - `met:false` is the verdict after a turn: unmet, and the CLI continues by itself.
+  - `met:false, failed:true` means Claude Code gave up on the goal (seen on 2.1.358). The goal is over and **not** achieved.
   - `met:true` is achieved.
-  - `met:true, sentinel:true` is `/goal clear`, which is **not** achieved.
+  - `met:true, sentinel:true` is `/goal clear`, which is **not** achieved. With no goal armed it only prints `No goal set`, which also ends a wait still following a goal.
   - `[Request interrupted by user]` is Esc. Esc leaves the goal armed.
 
   Only records after the send count, and a verdict only applies to a goal that is active in that wait (`tmux/goal.ts`). In `TmuxCliManager` the effects are:
@@ -800,7 +801,7 @@ Owner decisions (2026-11-22):
   - `Goal set:` is not taken for a finished local command.
   - The end reason carries the goal state (`onWaitEnded(reason, { goal })`).
 
-  The task is `completed` only for a real stop with goal `achieved`. A cleared, interrupted or never-set goal is `failed`. Cancel presses Esc and then types `/goal clear` while the task's wait still owns the session. Releasing a goal run that ended any other way without the goal achieved or cleared (timeout, dropped dialog, denied tool, Esc) also presses Esc and then `/goal clear`, unless another caller is already using the session. Either way a shared session is not left with an armed goal. Only a goal **set** in the wait is followed, so a goal left armed earlier never turns an ordinary message into a goal wait. Chat gets the same following of a `/goal` to its verdict.
+  The task is `completed` only for a real stop with goal `achieved`. A failed, cleared, interrupted or never-set goal is `failed`. Cancel presses Esc and then types `/goal clear` while the task's wait still owns the session. Releasing a goal run that ended any other way without the goal achieved, failed or cleared (timeout, dropped dialog, denied tool, Esc) also presses Esc and then `/goal clear`, unless another caller is already using the session. Either way a shared session is not left with an armed goal. Only a goal **set** in the wait is followed, so a goal left armed earlier never turns an ordinary message into a goal wait. Chat gets the same following of a `/goal` to its verdict.
 - **Mapped workdirs** are the access.json group workdirs, `defaultWorkdir`, and the agents.yaml project workdirs, compared by canonical path and read fresh each time. Their sessions are long-lived and shared with chat. Tasks never tear them down.
 - **Temporary workdirs** are every other workdir, such as a `/tmp` dir allowed by the dynamic roots. Their agents exist only for the tasks using them. Concurrent and later tasks on the same workdir reuse the session while it is alive. When the **last** open task on the workdir reaches CLOSED (not after each attempt, so a fallback candidate can still reuse it), `startTaskService({ onWorkdirReleased })` notifies the router. `task-service/workdir-teardown.ts` then kills each CLI's tmux session for that workdir and forgets its conversation id, skipping any session that is busy again. For OpenCode it only releases the router's `task:workdir:<dir>` binding. The OpenCode session itself is kept (owner: "just release session").
 - Tasks left UNKNOWN are not CLOSED, so their sessions stay until the operator resolves them. Sessions orphaned by a crash are reaped by the router's existing idle sweep.
