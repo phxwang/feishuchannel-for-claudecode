@@ -22,7 +22,7 @@ export function deadlines(engine: Engine, task: TaskRecord, now: number): { at: 
   const out: { at: number; kind: DeadlineKind }[] = []
   const b = task.budgets
   if (task.phase === 'PREPARED') out.push({ at: b.preparedExpiresAtMs, kind: 'prepared_expiry' })
-  if (RUN_PHASES.has(task.phase) && b.runDeadlineAtMs !== null) out.push({ at: b.runDeadlineAtMs, kind: 'run' })
+  if (RUN_PHASES.has(task.phase) && b.runDeadlineAtMs !== null) out.push({ at: Math.max(b.runDeadlineAtMs, engine.runtimes.get(task.taskId)?.replayUntilMs ?? 0), kind: 'run' })
   if (task.phase === 'ACTIVE' && b.lastActivityAtMs !== null) {
     const rt = engine.runtimes.get(task.taskId)
     if (!rt || rt.activeTools.size === 0) out.push({ at: b.lastActivityAtMs + task.policy.idleTimeoutSeconds * 1000, kind: 'idle' })

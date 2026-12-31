@@ -26,7 +26,14 @@
  *   hang <text>  a turn that streams "WORKING: <text>" and never finishes on
  *              its own. Escape interrupts it the way Claude Code does: a
  *              "[Request interrupted by user]" record and NO Stop hook
+ *   die <text>   a turn that streams "WORKING: <text>", then the CLI exits (its
+ *              tmux session goes with it) with no Stop
  *   anything else  an assistant turn replying "ECHO: <text>", then Stop
+ *
+ * Like Claude Code, one bracketed paste over 800 characters is collapsed and
+ * recorded inside a <pasted_content> tag, so a slash command in it never runs.
+ * With FAKE_CLAUDE_TRUST=1 it starts on the "Trust this folder?" prompt, where
+ * Enter picks "No, exit".
  *
  * stdin is raw (when it's a TTY) so a lone Escape keypress arrives at once.
  */
@@ -37,7 +44,7 @@ const [transcript, stopSignal] = process.argv.slice(2)
 mkdirSync(dirname(transcript), { recursive: true })
 mkdirSync(dirname(stopSignal), { recursive: true })
 
-const record = (line: unknown) => appendFileSync(transcript, `${JSON.stringify(line)}\n`)
+const record = (line: object) => appendFileSync(transcript, `${JSON.stringify({ timestamp: new Date().toISOString(), ...line })}\n`)
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const goalStatus = (fields: Record<string, unknown>) => record({ type: 'attachment', attachment: { type: 'goal_status', condition: 'c', ...fields } })
 let goalActive = false
@@ -96,11 +103,37 @@ function interruptTurn() {
   process.stdout.write('\n  ⎿  Interrupted · What should Claude do instead?\n❯ ')
 }
 
-process.stdout.write('❯ ')
+const PASTE_START = '\x1b[200~'
+const PASTE_END = '\x1b[201~'
+const PASTE_COLLAPSE_CHARS = 800
+let trusting = process.env.FAKE_CLAUDE_TRUST === '1'
+process.stdout.write(trusting
+  ? `Trust this folder?\n ${process.cwd()}\n Files here can run code without asking. Learn more\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel\n`
+  : '\x1b[?2004h❯ ')
+let collapsed = false
+let pasteCarry = ''
+/** Drop the bracketed-paste markers, noting a paste long enough to be collapsed. */
+function unwrapPastes(chunk: string): string {
+  let rest = pasteCarry + chunk
+  pasteCarry = ''
+  let out = ''
+  let start: number
+  while ((start = rest.indexOf(PASTE_START)) !== -1) {
+    const end = rest.indexOf(PASTE_END, start)
+    if (end === -1) { pasteCarry = rest.slice(start); return out + rest.slice(0, start) }
+    const body = rest.slice(start + PASTE_START.length, end)
+    if (body.length > PASTE_COLLAPSE_CHARS) collapsed = true
+    out += rest.slice(0, start) + body
+    rest = rest.slice(end + PASTE_END.length)
+  }
+  return out + rest
+}
 let buffer = ''
 if (process.stdin.isTTY) process.stdin.setRawMode(true)
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk: string) => {
+  if (trusting) { if (/[\r\n]/.test(chunk)) process.exit(0); return }
+  chunk = unwrapPastes(chunk)
   if (chunk.includes(ESC)) {
     interruptTurn()
     chunk = chunk.split(ESC).join('')
@@ -111,6 +144,14 @@ process.stdin.on('data', (chunk: string) => {
     const text = buffer.slice(0, nl).trim()
     buffer = buffer.slice(nl + 1)
     if (!text) continue
+    if (collapsed) {
+      collapsed = false
+      record({ type: 'user', message: { role: 'user', content: `\n\n<pasted_content id="ab12">\n${text}\n</pasted_content id="ab12">` } })
+      say(`ECHO: ${text}`)
+      stop()
+      process.stdout.write('\n❯ ')
+      continue
+    }
     if (asking !== null) {
       if (text === '1' || text === '2') answerMenu(text)
       continue
@@ -119,6 +160,12 @@ process.stdin.on('data', (chunk: string) => {
     if (slow) {
       record({ type: 'user', message: { role: 'user', content: text } })
       void slowTurn(Number(slow[1]), slow[2])
+      continue
+    }
+    if (text.startsWith('die ')) {
+      record({ type: 'user', message: { role: 'user', content: text } })
+      say(`WORKING: ${text.slice(4)}`)
+      setTimeout(() => process.exit(1), 500)
       continue
     }
     if (text.startsWith('ask ')) {

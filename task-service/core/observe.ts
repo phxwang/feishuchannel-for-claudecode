@@ -28,6 +28,8 @@ export interface Runtime {
   seenTools: Set<string>
   lastActivityCommitMs: number
   caps: BackendCapabilities | null
+  /** Re-attached turn: the run deadline does not fire before this (see REPLAY_GRACE_MS). 0 = none. */
+  replayUntilMs: number
 }
 
 /** Keep the last 1 MiB of the per-task event budget for control/terminal facts. */
