@@ -51,6 +51,9 @@ export interface StopContext {
   plainPane: string
 }
 
+/** Byte offset and time of the transcript record holding a delivered prompt. */
+export interface PromptLocation { offset: number; atMs: number }
+
 export interface TmuxCliProfile {
   readonly kind: TmuxCliKind
   /** Human-facing name used in debug logs and default dialog questions. */
@@ -90,10 +93,33 @@ export interface TmuxCliProfile {
   planSpawn(workdir: string, opts: SpawnOptions, resumeId?: string): SpawnPlan
   /** True once the CLI has booted far enough to accept typed input. */
   isReady(plainPane: string): boolean
+  /**
+   * Why a starting CLI can't take input without a decision from the user
+   * (Claude Code's folder-trust prompt), or null. Such a session is closed and
+   * the send fails before delivery; the router never answers for the user.
+   */
+  startupBlocker?(plainPane: string): string | null
+  /**
+   * Longest single paste of a slash command the CLI still runs as a command.
+   * Claude Code collapses a longer one into "[Pasted text]" and treats it as
+   * plain text. Longer commands are pasted in pieces of this size.
+   */
+  readonly commandPasteChars?: number
 
   transcriptPath(workdir: string, sessionId: string): string
   /** Degraded fallback when the session id is unknown; may return null if the CLI has no safe heuristic. */
   findLatestTranscript(workdir: string, sinceMs?: number): string | null
+  /**
+   * Where `prompt`, sent at or after `sinceMs`, was recorded in the transcript;
+   * null = no proof it arrived. Lets a turn be followed again after a router
+   * crash or reboot, when no handoff record was written.
+   */
+  findPrompt?(transcriptPath: string, prompt: string, sinceMs: number): PromptLocation | null
+  /**
+   * True if this line records that a turn finished normally. Only consulted
+   * when the session is gone: its stop signal file may not survive a reboot.
+   */
+  isTurnFinishedRecord?(line: string): boolean
   /** Learn the live session id after spawn, for CLIs that don't accept one up front. */
   discoverSessionId?(workdir: string): string | undefined
 

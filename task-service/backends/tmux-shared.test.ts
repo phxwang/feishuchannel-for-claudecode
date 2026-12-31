@@ -369,7 +369,7 @@ describe('SharedTmuxBackend (stub manager)', () => {
         return 'after'
       }
       const second = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
-      expect(await second.locate(c, { backendSessionId: 'no-such-session-rtask', backendTurnId: 'x', pid: null, pgid: null, processStartIdentity: null, extra: {} })).toBe('missing')
+      expect(await second.locate(c, { backendSessionId: 'no-such-session-rtask', backendTurnId: 'x', pid: null, pgid: null, processStartIdentity: null, extra: {} })).toBe('ended')
       const end = (await collect(second, c)).find(e => e.type === 'turn.ended') as any
       expect(resumed).toEqual([{ text: 'the prompt', anchor }])
       expect(end).toMatchObject({ outcome: 'completed', finalText: 'after' })

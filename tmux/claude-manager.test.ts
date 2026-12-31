@@ -3,10 +3,11 @@
  * claude CLI (tmux/test-fixtures/fake-claude.ts) inside a real tmux session.
  */
 import { afterAll, describe, expect, test } from 'bun:test'
-import { mkdtempSync, realpathSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { TmuxCliManager } from './manager'
+import { runTmux } from './tmux-exec'
 import { claudeProfile, isInterruptLine, isLocalCommandResultLine, parseAssistantTextLines } from './profiles/claude'
 import type { TmuxCliProfile } from './profile'
 
@@ -15,7 +16,7 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-mgr-')))
 const managers: { m: TmuxCliManager; workdir: string }[] = []
 
 /** The real Claude profile, with the binary and file locations pointed at the fake. */
-function setup() {
+function setup(env: Record<string, string> = {}) {
   const workdir = realpathSync(mkdtempSync(join(root, 'w-')))
   const transcript = join(root, `${workdir.split('/').pop()}.jsonl`)
   const stopSignal = join(root, `${workdir.split('/').pop()}.stop`)
@@ -23,7 +24,7 @@ function setup() {
     ...claudeProfile,
     sessionName: (w: string) => `${claudeProfile.sessionName(w)}-test`,
     prepareSpawn: () => {},
-    planSpawn: () => ({ argv: [process.execPath, FAKE, transcript, stopSignal], env: {}, sessionId: 'test-session' }),
+    planSpawn: () => ({ argv: [process.execPath, FAKE, transcript, stopSignal], env, sessionId: 'test-session' }),
     transcriptPath: () => transcript,
     findLatestTranscript: () => transcript,
     stopSignalPath: () => stopSignal,
@@ -31,7 +32,7 @@ function setup() {
   }
   const m = new TmuxCliManager(profile, { postStopQuietMs: 200, dialogCheckMs: 300, startupTimeoutMs: 8_000, replyTimeoutMs: 60_000 })
   managers.push({ m, workdir })
-  return { m, workdir }
+  return { m, workdir, transcript }
 }
 
 afterAll(async () => {
@@ -166,4 +167,63 @@ describe('TmuxCliManager + Claude profile (fake claude in real tmux)', () => {
     expect(await m.sendAndAwaitReply(workdir, 'hi', { onWaitEnded: (reason, info) => { ends.push({ reason, goal: info?.goal }) } })).toBe('ECHO: hi')
     expect(ends).toEqual([{ reason: 'stop', goal: 'none' }])
   }, 30_000)
+
+  test('a folder-trust prompt fails the send with a clear reason instead of swallowing the message', async () => {
+    const { m, workdir, transcript } = setup({ FAKE_CLAUDE_TRUST: '1' })
+    await expect(m.sendAndAwaitReply(workdir, 'hello')).rejects.toThrow(/trust.*folder/i)
+    expect(existsSync(transcript)).toBe(false)
+    expect(m.isBusy(workdir)).toBe(false)
+    expect((await runTmux(['has-session', '-t', `${claudeProfile.sessionName(workdir)}-test`])).ok).toBe(false)
+  }, 20_000)
+
+  test('a /goal longer than the paste-collapse limit is still run as a command', async () => {
+    const { m, workdir } = setup()
+    const ends: { reason: string; goal?: string }[] = []
+    const condition = `finish ${'x'.repeat(870)}`
+    await m.sendAndAwaitReply(workdir, `/goal turns=1 ${condition}`, { onWaitEnded: (reason, info) => { ends.push({ reason, goal: info?.goal }) } })
+    expect(ends).toEqual([{ reason: 'stop', goal: 'achieved' }])
+  }, 30_000)
+
+  test('a message sent while a long command is being pasted does not land inside it', async () => {
+    const { m, workdir, transcript } = setup()
+    const condition = `finish ${'x'.repeat(1500)}`
+    await m.ensureSession(workdir)
+    const goal = m.sendAndAwaitReply(workdir, `/goal turns=1 ${condition}`)
+    await new Promise(r => setTimeout(r, 450))
+    await m.sendLine(workdir, 'second')
+    await goal
+    const log = readFileSync(transcript, 'utf8')
+    expect(log).toContain(`<command-args>turns=1 ${condition}</command-args>`)
+    expect(log).toContain('ECHO: second')
+  }, 30_000)
+
+  test('a resumable session that fails to start keeps its conversation id', async () => {
+    const workdir = realpathSync(mkdtempSync(join(root, 'r-')))
+    const ids = new Map([[workdir, 'keep-me']])
+    const profile: TmuxCliProfile = { ...claudeProfile, resumable: true, sessionName: (w: string) => `${claudeProfile.sessionName(w)}-test`, prepareSpawn: () => {}, planSpawn: () => ({ argv: ['false'], env: {} }) }
+    const m = new TmuxCliManager(profile, { startupTimeoutMs: 5_000, persistence: { get: w => ids.get(w), set: (w, v) => { ids.set(w, v) }, delete: w => { ids.delete(w) } } })
+    await expect(m.sendAndAwaitReply(workdir, 'hi')).rejects.toThrow()
+    expect(ids.get(workdir)).toBe('keep-me')
+  }, 20_000)
+
+  test('a session that disappears mid-turn ends the wait with the text so far', async () => {
+    const { m, workdir } = setup()
+    const ends: string[] = []
+    expect(await m.sendAndAwaitReply(workdir, 'die early', { onWaitEnded: reason => { ends.push(reason) } })).toBe('WORKING: early')
+    expect(ends).toEqual(['session_gone'])
+    expect(m.isBusy(workdir)).toBe(false)
+  }, 20_000)
+})
+
+describe('claudeProfile startup screens', () => {
+  const TRUST = [' Trust this folder?', ' /Volumes/x', ' Files here can run code without asking. Learn more', ' ❯ No, exit', '   Yes, I trust this folder', ' enter to confirm · esc to cancel', ''].join('\n')
+  test('the trust prompt is a blocker, not a ready input box', () => {
+    expect(claudeProfile.isReady(TRUST)).toBe(false)
+    expect(claudeProfile.startupBlocker!(TRUST)).toMatch(/trust/i)
+  })
+  test('a conversation that merely shows that text above the input box is ready', () => {
+    const pane = `${TRUST}\n────\n❯ \n────\n  ⏸ manual mode on · ? for shortcuts\n`
+    expect(claudeProfile.isReady(pane)).toBe(true)
+    expect(claudeProfile.startupBlocker!(pane)).toBeNull()
+  })
 })

@@ -100,7 +100,7 @@ export interface WaitEndInfo {
   goal: GoalState
 }
 
-export type WaitEndReason = 'stop' | 'session_killed' | 'timeout' | 'background_idle' | 'quiet' | 'local_command' | 'idle_no_turn' | 'dialog_ended' | 'interrupted'
+export type WaitEndReason = 'stop' | 'session_killed' | 'session_gone' | 'timeout' | 'background_idle' | 'quiet' | 'local_command' | 'idle_no_turn' | 'dialog_ended' | 'interrupted'
 
 export interface TmuxManagerOptions {
   dbg?: (msg: string) => void
@@ -174,6 +174,12 @@ const NO_TURN_IDLE_MS = 20_000
 const LOCAL_COMMAND_QUIET_MS = 3_000
 /** How often a pending dialog answer re-checks that its session still exists. */
 const DIALOG_ABANDON_POLL_MS = 1_000
+/** How often a reply wait checks that its tmux session still exists. */
+const SESSION_CHECK_MS = 2_000
+/** Consecutive failed checks before the session counts as gone (one can be a tmux hiccup). */
+const SESSION_GONE_CHECKS = 2
+/** Pause between the pieces of a long slash command, so the CLI reads them as separate pastes. */
+const COMMAND_PIECE_DELAY_MS = 300
 /** Internal: the dialog's session was killed before anyone answered. */
 const DIALOG_ABANDONED = Symbol('dialog-abandoned')
 
@@ -207,6 +213,8 @@ export class TmuxCliManager {
   private readonly persistence: TmuxManagerOptions['persistence']
   /** Workdirs with a confirmed live tmux session, to skip a has-session round-trip per message. */
   private knownAlive = new Set<string>()
+  /** tmux session -> settles when the input being typed into it is complete. */
+  private inputLocks = new Map<string, Promise<void>>()
   /** workdir -> live CLI session id (spawn-time for Claude, discovered from hook signals for agy). */
   private sessionIds = new Map<string, string>()
   /** workdir -> the in-flight reply wait, so a second message joins it instead of racing a second collect loop on the same pane. */
@@ -278,7 +286,7 @@ export class TmuxCliManager {
   async sendEscape(workdir: string): Promise<void> {
     const name = this.profile.sessionName(workdir)
     if (!(await this.hasSession(name))) return
-    await runTmux(['send-keys', '-t', name, 'Escape'])
+    await this.withInputLock(name, () => runTmux(['send-keys', '-t', name, 'Escape']))
   }
 
   /**
@@ -329,7 +337,7 @@ export class TmuxCliManager {
     const name = this.profile.sessionName(workdir)
     if (this.knownAlive.has(workdir) && await this.hasSession(name)) return name
 
-    if (await this.hasSession(name)) {
+    if (await this.hasSession(name) && !(await this.closeIfBlocked(name))) {
       this.knownAlive.add(workdir)
       // Reattaching after a router restart: recover the session id so
       // transcript tailing targets the exact file.
@@ -358,9 +366,33 @@ export class TmuxCliManager {
     if (sessionId) this.rememberSessionId(workdir, sessionId)
     else { this.sessionIds.delete(workdir); this.persistence?.delete(workdir) }
 
-    await this.waitForStartup(name, spawnStartMs)
+    try {
+      await this.waitForStartup(name, spawnStartMs)
+    } catch (e) {
+      // Nothing was ever sent to a brand-new session: don't leave its id behind.
+      // A resumed conversation is still there, so its id is kept.
+      if (!resumeId) {
+        this.sessionIds.delete(workdir)
+        this.persistence?.delete(workdir)
+      }
+      throw e
+    }
     this.knownAlive.add(workdir)
     return name
+  }
+
+  /**
+   * Close a session stuck on a startup prompt only the user can answer (no
+   * conversation exists yet, so nothing is lost). Returns the reason, or null.
+   */
+  private async closeIfBlocked(name: string, plainPane?: string): Promise<string | null> {
+    if (!this.profile.startupBlocker) return null
+    const reason = this.profile.startupBlocker(plainPane ?? stripAnsi(await this.capturePane(name)))
+    if (reason) {
+      this.dbg(`${this.tag()}: closing session ${name}, blocked at startup: ${reason}`)
+      await runTmux(['kill-session', '-t', name])
+    }
+    return reason
   }
 
   /**
@@ -374,6 +406,8 @@ export class TmuxCliManager {
       const r = await runTmux(['capture-pane', '-p', '-t', name])
       if (!r.ok && !(await this.hasSession(name))) throw new Error(`${this.profile.label} exited during startup (tmux session ${name} is gone)`)
       if (r.ok && this.profile.isReady(r.stdout)) return
+      const blocked = r.ok ? await this.closeIfBlocked(name, r.stdout) : null
+      if (blocked) throw new Error(blocked)
       await new Promise(res => setTimeout(res, 200))
     }
     this.dbg(`${this.tag()}: startup wait timed out for session ${name}, proceeding anyway`)
@@ -383,7 +417,33 @@ export class TmuxCliManager {
    * Deliver `text` as one bracketed paste, then a separate Enter — a plain
    * `send-keys -l` would submit at the first embedded newline.
    */
-  private async sendKeys(name: string, text: string): Promise<void> {
+  private sendKeys(name: string, text: string): Promise<void> {
+    return this.withInputLock(name, () => this.typeAndSubmit(name, text))
+  }
+
+  /** One input at a time per session: a long command is pasted in pieces, and nothing may land between them. */
+  private async withInputLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+    const run = (this.inputLocks.get(name) ?? Promise.resolve()).then(fn)
+    const settled = run.then(() => {}, () => {})
+    this.inputLocks.set(name, settled)
+    try {
+      return await run
+    } finally {
+      if (this.inputLocks.get(name) === settled) this.inputLocks.delete(name)
+    }
+  }
+
+  private async typeAndSubmit(name: string, text: string): Promise<void> {
+    const pieces = splitCommand(text, this.profile.commandPasteChars)
+    for (const [i, piece] of pieces.entries()) {
+      if (i > 0) await new Promise(r => setTimeout(r, COMMAND_PIECE_DELAY_MS))
+      await this.paste(name, piece)
+    }
+    const enter = await runTmux(['send-keys', '-t', name, 'Enter'])
+    if (!enter.ok) throw new Error(`tmux send-keys (Enter) failed: ${enter.stderr || enter.stdout}`)
+  }
+
+  private async paste(name: string, text: string): Promise<void> {
     // A private named buffer, deleted on paste (-d): the default buffer is
     // shared by every session on the tmux server, so two workdirs sending at
     // once could otherwise paste each other's text.
@@ -395,8 +455,6 @@ export class TmuxCliManager {
     if (!load.ok) throw new Error(`tmux load-buffer failed: ${load.stderr || load.stdout}`)
     const paste = await runTmux(['paste-buffer', '-b', buffer, '-d', '-t', name, '-p'])
     if (!paste.ok) throw new Error(`tmux paste-buffer failed: ${paste.stderr || paste.stdout}`)
-    const enter = await runTmux(['send-keys', '-t', name, 'Enter'])
-    if (!enter.ok) throw new Error(`tmux send-keys (Enter) failed: ${enter.stderr || enter.stdout}`)
   }
 
   /**
@@ -458,14 +516,15 @@ export class TmuxCliManager {
    * from the anchor, so text and a stop written in between are picked up.
    * Registers as the workdir's in-flight wait, exactly like the original, so
    * later messages are absorbed/queued instead of racing a second wait.
-   * Throws (nothing changed) if the session is gone or a wait is in flight.
+   * If the session is gone, what the transcript recorded still decides the
+   * outcome (achieved goal, stop, or 'session_gone').
+   * Throws (nothing changed) if a wait is already in flight.
    */
   async resumeAwaitReply(workdir: string, text: string, anchor: ReplyAnchor, opts: SendAndAwaitReplyOptions = {}): Promise<string> {
     const name = this.profile.sessionName(workdir)
+    const alive = await this.hasSession(name)
     if (this.queues.has(workdir)) throw new Error(`a reply wait is already in flight for ${workdir}`)
-    if (!(await this.hasSession(name))) throw new Error(`session ${name} no longer exists`)
-    if (this.queues.has(workdir)) throw new Error(`a reply wait is already in flight for ${workdir}`)
-    this.knownAlive.add(workdir)
+    if (alive) this.knownAlive.add(workdir)
     if (anchor.sessionId) this.rememberSessionId(workdir, anchor.sessionId)
     this.dbg(`${this.tag()}: resuming the reply wait for ${workdir} from offset ${anchor.startOffset}`)
     return this.beginWait(workdir, text, opts, async (owners, markDelivered) => {
@@ -477,6 +536,27 @@ export class TmuxCliManager {
         this.dbg(`${this.tag()}: error while waiting for ${workdir}'s resumed reply: ${e}`)
       }
     })
+  }
+
+  /**
+   * Rebuild a turn's anchor from the CLI's own transcript, for a turn whose
+   * router died without handing it off. 'no_transcript' = the session's
+   * transcript was never created, so the CLI never received any input.
+   * Null = no proof either way.
+   */
+  rebuildAnchor(workdir: string, prompt: string, sinceMs: number): ReplyAnchor | 'no_transcript' | null {
+    if (!this.profile.findPrompt) return null
+    const sessionId = this.sessionIds.get(workdir) ?? this.persistence?.get(workdir)
+    if (!sessionId) return null
+    const transcriptPath = this.profile.transcriptPath(workdir, sessionId)
+    if (!existsSync(transcriptPath)) return 'no_transcript'
+    const found = this.profile.findPrompt(transcriptPath, prompt, sinceMs)
+    if (!found) return null
+    return {
+      sessionId, transcriptPath, startOffset: found.offset, signalPath: this.profile.stopSignalPath(workdir, sessionId),
+      // Any stop signalled after the prompt was recorded belongs to this turn.
+      baselineStopMs: found.atMs, beforeSendMs: found.atMs,
+    }
   }
 
   /** Register `text` as the workdir's in-flight head and run `body` as its wait. */
@@ -566,11 +646,16 @@ export class TmuxCliManager {
   ): Promise<void> {
     const profile = this.profile
     const name = profile.sessionName(workdir)
-    let deadline = beforeSendMs + this.replyTimeoutMs
+    // From now, not from the send: a turn resumed long after it was sent must still be read.
+    let deadline = Date.now() + this.replyTimeoutMs
     const epoch = this.epochs.get(workdir) ?? 0
     const sessionKilled = () => (this.epochs.get(workdir) ?? 0) !== epoch
     let lastChangeMs = Date.now()
     let lastDialogCheckMs = Date.now()
+    let lastSessionCheckMs = Date.now()
+    let sessionMisses = 0
+    /** The transcript's last activity is a normally finished turn (not yet acted on). */
+    let finishedRecord = false
     let lastStuckNotifyMs = 0
     /** Stuck-pane screenshots sent since the transcript last changed (drives the backoff). */
     let stuckNotifyCount = 0
@@ -634,6 +719,8 @@ export class TmuxCliManager {
         if (profile.isLocalCommandResult?.(line)) sawLocalCommandResult = true
         if (profile.isTurnEnd?.(line)) sawTurnEnd = true
         if (profile.isInterrupt?.(line)) sawInterrupt = true
+        if (profile.isTurnFinishedRecord?.(line)) finishedRecord = true
+        else if (profile.parseText([line]).length || profile.parseProgress([line]).length) finishedRecord = false
         const goalSignal = profile.parseGoalSignal?.(line)
         if (goalSignal) {
           const before = goal
@@ -760,6 +847,24 @@ export class TmuxCliManager {
         }
         ended('stop')
         return
+      }
+      if (isQuietDone(lastSessionCheckMs, Date.now(), SESSION_CHECK_MS)) {
+        lastSessionCheckMs = Date.now()
+        sessionMisses = await this.hasSession(name) ? 0 : sessionMisses + 1
+        if (sessionMisses >= SESSION_GONE_CHECKS) {
+          if (readGrowth() || stopFired()) continue  // written just before it went away
+          if (finishedRecord) {
+            // The turn finished but its stop signal file is lost (reboot): handle it as that stop, once.
+            finishedRecord = false
+            sawTurnEnd = true
+            continue
+          }
+          this.dbg(`${this.tag()}: ${workdir}'s session no longer exists — ending its reply wait`)
+          this.knownAlive.delete(workdir)
+          // Background work died with the session; an achieved goal stands.
+          ended(goal === 'achieved' ? 'stop' : 'session_gone')
+          return
+        }
       }
       if (waitCappedSinceStop && isQuietDone(lastChangeMs, Date.now(), this.backgroundIdleCapMs)) {
         this.dbg(`${this.tag()}: ${workdir} — no activity for ${this.backgroundIdleCapMs}ms while waiting on background tasks, treating the reply as finished`)
@@ -932,4 +1037,12 @@ export class TmuxCliManager {
       }
     }
   }
+}
+
+/** Pieces to paste `text` in: more than one only for a slash command over the CLI's paste limit. */
+export function splitCommand(text: string, maxChars: number | undefined): string[] {
+  if (!maxChars || !text.trimStart().startsWith('/')) return [text]
+  const chars = Array.from(text)  // by code point, so an emoji is never cut in half
+  if (chars.length <= maxChars) return [text]
+  return Array.from({ length: Math.ceil(chars.length / maxChars) }, (_, i) => chars.slice(i * maxChars, (i + 1) * maxChars).join(''))
 }

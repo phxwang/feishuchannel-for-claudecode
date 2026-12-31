@@ -199,6 +199,16 @@ All backends run through the router's existing execution objects. A task on a wo
 
 `router_capabilities` reports `toolProfile` for each backend (`null` = the agent inherits the host user's CLI tools, MCP servers and plugins).
 
-A tmux turn in flight is followed from router memory. A **planned** restart hands it to the next router (§4a). If the router dies without one (crash, `kill -9`), the task becomes UNKNOWN; use `router_task_cancel` or `admin.ts release`. Input is never resent.
+A tmux turn in flight is followed from router memory. A **planned** restart hands it to the next router (§4a). If the router dies without one (crash, `kill -9`, reboot), the task is briefly UNKNOWN while the next router reads the CLI's own transcript (Claude only) for the prompt it sent:
+
+- session still there: the turn is followed again (`ACTIVE`), or completed if it finished meanwhile
+- session gone: the recorded outcome stands (an achieved goal, or a turn Claude recorded as finished, is `completed`); anything else is `failed` (`session_gone`)
+- session in use by another message: it stays UNKNOWN and is retried every 30 s
+- session gone and no transcript was ever created: `failed`, the input never arrived
+- no proof that the prompt arrived: it stays UNKNOWN; use `router_task_cancel` or `admin.ts release`
+
+A turn found this way gets 15 s to be read before an already-passed run deadline applies. Messages typed into the session by hand while no router ran count as part of the turn. Codex and agy tmux turns still stay UNKNOWN after a crash. Input is never resent.
+
+Claude Code's folder-trust prompt fails a task before delivery (`startup_failed`); the router never answers it. Trust a parent folder once to cover all temporary workdirs under it.
 
 Not advertised in phase 1: clean-failure fallback (except Claude's auth failure), checkpoint handoff, same-owner reset resume, native `/goal` on backends other than `claude/tmux`, multi-turn (`router_task_add_turn` returns `UNSUPPORTED_CAPABILITY`).

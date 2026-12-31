@@ -9,9 +9,10 @@ const FAKE = join(import.meta.dir, '..', '..', 'tmux', 'test-fixtures', 'fake-cl
 /**
  * A manager whose sessions run the fake claude. Two managers built with the
  * same `root` address the same session and transcript for a workdir, the way
- * a restarted router's new manager does.
+ * a restarted router's new manager does. `sessions` stands in for the
+ * persisted workdir → session id map (router.db).
  */
-export function fakeClaudeManager(root: string) {
+export function fakeClaudeManager(root: string, sessions?: Map<string, string>) {
   let spawns = 0
   const transcript = (w: string) => join(root, `${w.split('/').pop()}.jsonl`)
   const profile: TmuxCliProfile = {
@@ -24,7 +25,8 @@ export function fakeClaudeManager(root: string) {
     stopSignalPath: (w: string) => `${transcript(w)}.stop`,
     afterStop: () => ({ wait: 'done' }),
   }
-  const m = new TmuxCliManager(profile, { postStopQuietMs: 200, dialogCheckMs: 300, startupTimeoutMs: 8_000, replyTimeoutMs: 60_000 })
+  const m = new TmuxCliManager(profile, { postStopQuietMs: 200, dialogCheckMs: 300, startupTimeoutMs: 8_000, replyTimeoutMs: 60_000,
+    ...(sessions ? { persistence: { get: (w: string) => sessions.get(w), set: (w: string, id: string) => { sessions.set(w, id) }, delete: (w: string) => { sessions.delete(w) } } } : {}) })
   return { m, spawnCount: () => spawns }
 }
 

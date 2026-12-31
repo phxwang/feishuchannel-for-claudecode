@@ -12,6 +12,8 @@ import { join } from 'path'
 import { createHash, randomUUID } from 'crypto'
 import { backgroundWaitAfterStop, pendingBackgroundTaskIds } from '../../background-tasks'
 import { parseClaudeGoalSignal } from './claude-goal'
+import { findClaudePrompt, isClaudeTurnFinishedRecord } from './claude-recovery'
+import { claudeStartupBlocker } from './claude-startup'
 import { parseDialogOptions, parseRunningShellCount, parseTabBar, type DialogOption } from '../dialog'
 import { resolveBin, type ProgressEvent, type SpawnOptions, type SpawnPlan, type StopContext, type StopOutcome, type TmuxCliProfile } from '../profile'
 
@@ -266,6 +268,9 @@ function pendingBackgroundTasks(transcriptPath: string | null): Set<string> {
 
 const CLAUDE_BIN = resolveBin('claude', [join(homedir(), '.local', 'bin', 'claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'])
 
+/** Claude Code 2.1.358 collapses a single paste over 800 characters; stay well below. */
+const COMMAND_PASTE_CHARS = 400
+
 export const claudeProfile: TmuxCliProfile = {
   kind: 'claude',
   label: 'Claude',
@@ -291,10 +296,14 @@ export const claudeProfile: TmuxCliProfile = {
    * Polls for the input-box prompt character — NOT the transcript file:
    * Claude Code doesn't create the .jsonl until the first message is sent.
    */
-  isReady: (plainPane: string) => plainPane.includes('❯'),
+  isReady: (plainPane: string) => plainPane.includes('❯') && claudeStartupBlocker(plainPane) === null,
+  startupBlocker: claudeStartupBlocker,
+  commandPasteChars: COMMAND_PASTE_CHARS,
 
   transcriptPath: transcriptPathForSession,
   findLatestTranscript,
+  findPrompt: findClaudePrompt,
+  isTurnFinishedRecord: isClaudeTurnFinishedRecord,
 
   stopSignalPath: (_workdir: string, sessionId: string | undefined) => sessionId ? stopSignalPathFor(sessionId) : null,
 

@@ -98,7 +98,7 @@ export function prepareArgs(h: Harness, over: Record<string, any> = {}) {
     projectId: null,
     workdir: over.workdir ?? h.workdir,
     backend: fallback.candidates[0],
-    assignment: { inputKind: 'text', prompt: over.prompt ?? 'Do the thing.', contractSha256: CONTRACT },
+    assignment: { inputKind: over.inputKind ?? 'text', prompt: over.prompt ?? 'Do the thing.', contractSha256: CONTRACT },
     policy: {
       inputMode: 'single_turn',
       fallback,

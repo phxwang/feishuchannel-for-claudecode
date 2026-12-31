@@ -69,6 +69,8 @@ export interface AttemptContext {
   permissionMode: PermissionMode
   /** Private 0700 directory for this attempt (run files, signal dirs). */
   runDir: string
+  /** What was submitted and when the attempt started: lets a backend prove delivery from the CLI's own records after a crash. */
+  submission?: { inputKind: 'text' | 'native_goal'; prompt: string; startedAtMs: number; accepted: boolean }
   /** JSON Schema for the final message (`assignment.outputSchema`), or null. */
   outputSchema: Record<string, unknown> | null
 }
@@ -108,7 +110,7 @@ export interface TurnProcess { exitCode: number | null; signal: string | null; c
 
 export type BackendEvent =
   | { type: 'delivery'; status: 'accepted' }
-  | { type: 'delivery'; status: 'not_sent'; failure: NotSent }
+  | { type: 'delivery'; status: 'not_sent'; failure: NotSent; /** Found out after a restart: the used grant is not restored. */ afterRestart?: true }
   | { type: 'delivery'; status: 'unknown'; detail: string }
   | { type: 'handle'; handle: BackendHandle }
   /**

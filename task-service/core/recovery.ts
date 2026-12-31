@@ -113,7 +113,7 @@ export async function reconcileTask(engine: Engine, task: TaskRecord): Promise<v
       events: [attemptEvent('owner.reconciled', reconciled, turn.turnId, { generation: reconciled.generation, location: where })],
     }
   })
-  if (res && res.task.phase === 'ACTIVE') engine.startObserve(res.task, store.getAttempt(attempt.executionAttemptId)!)
+  if (res && res.task.phase === 'ACTIVE') engine.startObserve(res.task, store.getAttempt(attempt.executionAttemptId)!, true)
   engine.kick(task.taskId)
 }
 

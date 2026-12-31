@@ -36,6 +36,13 @@ export interface EngineDeps {
   maxConcurrentTasks?: number
 }
 
+/**
+ * After re-attaching, how long the run deadline is held back so a turn that
+ * already finished is read as finished, not timed out. Not a fresh budget: a
+ * turn still running past its deadline is stopped right after.
+ */
+const REPLAY_GRACE_MS = 15_000
+
 export class Engine implements TimerHost {
   readonly runtimes = new Map<string, Runtime>()
   readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -94,10 +101,10 @@ export class Engine implements TimerHost {
     switch (task.phase) {
       case 'STARTING':
         if (attempt && attempt.state === 'planned') await this.dispatch(task, attempt)
-        else if (attempt && observable(attempt) && !this.runtimes.has(task.taskId) && attempt.delivery !== 'not_sent') this.startObserve(task, attempt)
+        else if (attempt && observable(attempt) && !this.runtimes.has(task.taskId) && attempt.delivery !== 'not_sent') this.startObserve(task, attempt, true)
         return
       case 'ACTIVE': case 'WAITING_PERMISSION': case 'WAITING_INPUT':
-        if (attempt && observable(attempt) && !this.runtimes.has(task.taskId)) this.startObserve(task, attempt)
+        if (attempt && observable(attempt) && !this.runtimes.has(task.taskId)) this.startObserve(task, attempt, true)
         return
       case 'FALLBACK_PENDING':
         await evaluateFallback(this, task)
@@ -131,7 +138,10 @@ export class Engine implements TimerHost {
   attemptContext(task: TaskRecord, attempt: AttemptRecord, turnId: string): AttemptContext {
     const runDir = join(this.deps.runRoot, attempt.executionAttemptId)
     mkdirSync(runDir, { recursive: true, mode: 0o700 })
+    const prompt = this.deps.store.getPrompt(task.taskId)
     return {
+      ...(prompt !== undefined && attempt.startedAtMs !== null
+        ? { submission: { ...effectiveSubmission(task, attempt.candidateIndex, prompt), startedAtMs: attempt.startedAtMs, accepted: attempt.delivery === 'accepted' } } : {}),
       taskId: task.taskId,
       executionAttemptId: attempt.executionAttemptId,
       executionId: attempt.executionId,
@@ -345,7 +355,8 @@ export class Engine implements TimerHost {
   }
 
   // ── observation ────────────────────────────────────────────────────────
-  startObserve(task: TaskRecord, attempt: AttemptRecord): void {
+  /** `reattached`: the turn was already in flight, so its outcome may already be recorded and only needs reading. */
+  startObserve(task: TaskRecord, attempt: AttemptRecord, reattached = false): void {
     if (this.runtimes.has(task.taskId)) return
     const turn = this.currentTurn(task)
     if (!turn) return
@@ -357,6 +368,7 @@ export class Engine implements TimerHost {
       ...restoreTurnState(this.deps.store, task.taskId, turn.turnId),
       lastActivityCommitMs: 0,
       caps: null,
+      replayUntilMs: reattached ? this.deps.clock.now() + REPLAY_GRACE_MS : 0,
     }
     this.runtimes.set(task.taskId, rt)
     const ctx = this.attemptContext(task, attempt, turn.turnId)
