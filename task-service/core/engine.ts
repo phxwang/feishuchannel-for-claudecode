@@ -141,7 +141,7 @@ export class Engine implements TimerHost {
     const prompt = this.deps.store.getPrompt(task.taskId)
     return {
       ...(prompt !== undefined && attempt.startedAtMs !== null
-        ? { submission: { ...effectiveSubmission(task, attempt.candidateIndex, prompt), startedAtMs: attempt.startedAtMs } } : {}),
+        ? { submission: { ...effectiveSubmission(task, attempt.candidateIndex, prompt), startedAtMs: attempt.startedAtMs, accepted: attempt.delivery === 'accepted' } } : {}),
       taskId: task.taskId,
       executionAttemptId: attempt.executionAttemptId,
       executionId: attempt.executionId,

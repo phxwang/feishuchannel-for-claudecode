@@ -3,7 +3,7 @@
  * claude CLI (tmux/test-fixtures/fake-claude.ts) inside a real tmux session.
  */
 import { afterAll, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, realpathSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { TmuxCliManager } from './manager'
@@ -183,6 +183,28 @@ describe('TmuxCliManager + Claude profile (fake claude in real tmux)', () => {
     await m.sendAndAwaitReply(workdir, `/goal turns=1 ${condition}`, { onWaitEnded: (reason, info) => { ends.push({ reason, goal: info?.goal }) } })
     expect(ends).toEqual([{ reason: 'stop', goal: 'achieved' }])
   }, 30_000)
+
+  test('a message sent while a long command is being pasted does not land inside it', async () => {
+    const { m, workdir, transcript } = setup()
+    const condition = `finish ${'x'.repeat(1500)}`
+    await m.ensureSession(workdir)
+    const goal = m.sendAndAwaitReply(workdir, `/goal turns=1 ${condition}`)
+    await new Promise(r => setTimeout(r, 450))
+    await m.sendLine(workdir, 'second')
+    await goal
+    const log = readFileSync(transcript, 'utf8')
+    expect(log).toContain(`<command-args>turns=1 ${condition}</command-args>`)
+    expect(log).toContain('ECHO: second')
+  }, 30_000)
+
+  test('a resumable session that fails to start keeps its conversation id', async () => {
+    const workdir = realpathSync(mkdtempSync(join(root, 'r-')))
+    const ids = new Map([[workdir, 'keep-me']])
+    const profile: TmuxCliProfile = { ...claudeProfile, resumable: true, sessionName: (w: string) => `${claudeProfile.sessionName(w)}-test`, prepareSpawn: () => {}, planSpawn: () => ({ argv: ['false'], env: {} }) }
+    const m = new TmuxCliManager(profile, { startupTimeoutMs: 5_000, persistence: { get: w => ids.get(w), set: (w, v) => { ids.set(w, v) }, delete: w => { ids.delete(w) } } })
+    await expect(m.sendAndAwaitReply(workdir, 'hi')).rejects.toThrow()
+    expect(ids.get(workdir)).toBe('keep-me')
+  }, 20_000)
 
   test('a session that disappears mid-turn ends the wait with the text so far', async () => {
     const { m, workdir } = setup()

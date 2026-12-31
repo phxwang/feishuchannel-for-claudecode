@@ -213,6 +213,8 @@ export class TmuxCliManager {
   private readonly persistence: TmuxManagerOptions['persistence']
   /** Workdirs with a confirmed live tmux session, to skip a has-session round-trip per message. */
   private knownAlive = new Set<string>()
+  /** tmux session -> settles when the input being typed into it is complete. */
+  private inputLocks = new Map<string, Promise<void>>()
   /** workdir -> live CLI session id (spawn-time for Claude, discovered from hook signals for agy). */
   private sessionIds = new Map<string, string>()
   /** workdir -> the in-flight reply wait, so a second message joins it instead of racing a second collect loop on the same pane. */
@@ -284,7 +286,7 @@ export class TmuxCliManager {
   async sendEscape(workdir: string): Promise<void> {
     const name = this.profile.sessionName(workdir)
     if (!(await this.hasSession(name))) return
-    await runTmux(['send-keys', '-t', name, 'Escape'])
+    await this.withInputLock(name, () => runTmux(['send-keys', '-t', name, 'Escape']))
   }
 
   /**
@@ -367,9 +369,12 @@ export class TmuxCliManager {
     try {
       await this.waitForStartup(name, spawnStartMs)
     } catch (e) {
-      // Nothing was ever sent to this session: don't leave its id behind.
-      this.sessionIds.delete(workdir)
-      this.persistence?.delete(workdir)
+      // Nothing was ever sent to a brand-new session: don't leave its id behind.
+      // A resumed conversation is still there, so its id is kept.
+      if (!resumeId) {
+        this.sessionIds.delete(workdir)
+        this.persistence?.delete(workdir)
+      }
       throw e
     }
     this.knownAlive.add(workdir)
@@ -412,7 +417,23 @@ export class TmuxCliManager {
    * Deliver `text` as one bracketed paste, then a separate Enter — a plain
    * `send-keys -l` would submit at the first embedded newline.
    */
-  private async sendKeys(name: string, text: string): Promise<void> {
+  private sendKeys(name: string, text: string): Promise<void> {
+    return this.withInputLock(name, () => this.typeAndSubmit(name, text))
+  }
+
+  /** One input at a time per session: a long command is pasted in pieces, and nothing may land between them. */
+  private async withInputLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+    const run = (this.inputLocks.get(name) ?? Promise.resolve()).then(fn)
+    const settled = run.then(() => {}, () => {})
+    this.inputLocks.set(name, settled)
+    try {
+      return await run
+    } finally {
+      if (this.inputLocks.get(name) === settled) this.inputLocks.delete(name)
+    }
+  }
+
+  private async typeAndSubmit(name: string, text: string): Promise<void> {
     const pieces = splitCommand(text, this.profile.commandPasteChars)
     for (const [i, piece] of pieces.entries()) {
       if (i > 0) await new Promise(r => setTimeout(r, COMMAND_PIECE_DELAY_MS))
@@ -633,6 +654,8 @@ export class TmuxCliManager {
     let lastDialogCheckMs = Date.now()
     let lastSessionCheckMs = Date.now()
     let sessionMisses = 0
+    /** The transcript's last activity is a normally finished turn (not yet acted on). */
+    let finishedRecord = false
     let lastStuckNotifyMs = 0
     /** Stuck-pane screenshots sent since the transcript last changed (drives the backoff). */
     let stuckNotifyCount = 0
@@ -696,6 +719,8 @@ export class TmuxCliManager {
         if (profile.isLocalCommandResult?.(line)) sawLocalCommandResult = true
         if (profile.isTurnEnd?.(line)) sawTurnEnd = true
         if (profile.isInterrupt?.(line)) sawInterrupt = true
+        if (profile.isTurnFinishedRecord?.(line)) finishedRecord = true
+        else if (profile.parseText([line]).length || profile.parseProgress([line]).length) finishedRecord = false
         const goalSignal = profile.parseGoalSignal?.(line)
         if (goalSignal) {
           const before = goal
@@ -828,6 +853,12 @@ export class TmuxCliManager {
         sessionMisses = await this.hasSession(name) ? 0 : sessionMisses + 1
         if (sessionMisses >= SESSION_GONE_CHECKS) {
           if (readGrowth() || stopFired()) continue  // written just before it went away
+          if (finishedRecord) {
+            // The turn finished but its stop signal file is lost (reboot): handle it as that stop, once.
+            finishedRecord = false
+            sawTurnEnd = true
+            continue
+          }
           this.dbg(`${this.tag()}: ${workdir}'s session no longer exists — ending its reply wait`)
           this.knownAlive.delete(workdir)
           // Background work died with the session; an achieved goal stands.

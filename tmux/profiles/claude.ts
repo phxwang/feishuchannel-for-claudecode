@@ -12,7 +12,7 @@ import { join } from 'path'
 import { createHash, randomUUID } from 'crypto'
 import { backgroundWaitAfterStop, pendingBackgroundTaskIds } from '../../background-tasks'
 import { parseClaudeGoalSignal } from './claude-goal'
-import { findClaudePrompt } from './claude-recovery'
+import { findClaudePrompt, isClaudeTurnFinishedRecord } from './claude-recovery'
 import { claudeStartupBlocker } from './claude-startup'
 import { parseDialogOptions, parseRunningShellCount, parseTabBar, type DialogOption } from '../dialog'
 import { resolveBin, type ProgressEvent, type SpawnOptions, type SpawnPlan, type StopContext, type StopOutcome, type TmuxCliProfile } from '../profile'
@@ -303,6 +303,7 @@ export const claudeProfile: TmuxCliProfile = {
   transcriptPath: transcriptPathForSession,
   findLatestTranscript,
   findPrompt: findClaudePrompt,
+  isTurnFinishedRecord: isClaudeTurnFinishedRecord,
 
   stopSignalPath: (_workdir: string, sessionId: string | undefined) => sessionId ? stopSignalPathFor(sessionId) : null,
 

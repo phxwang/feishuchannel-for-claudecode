@@ -115,6 +115,11 @@ export interface TmuxCliProfile {
    * crash or reboot, when no handoff record was written.
    */
   findPrompt?(transcriptPath: string, prompt: string, sinceMs: number): PromptLocation | null
+  /**
+   * True if this line records that a turn finished normally. Only consulted
+   * when the session is gone: its stop signal file may not survive a reboot.
+   */
+  isTurnFinishedRecord?(line: string): boolean
   /** Learn the live session id after spawn, for CLIs that don't accept one up front. */
   discoverSessionId?(workdir: string): string | undefined
 

@@ -49,6 +49,13 @@ function parseRecord(line: string): TranscriptRecord | null {
   }
 }
 
+/** Claude Code's `system/turn_duration` record, written after a turn's Stop hooks have run. */
+export function isClaudeTurnFinishedRecord(line: string): boolean {
+  if (!line.includes('"turn_duration"')) return false
+  const r = parseRecord(line) as { type?: string; subtype?: string } | null
+  return r?.type === 'system' && r.subtype === 'turn_duration'
+}
+
 export function findClaudePrompt(transcriptPath: string, prompt: string, sinceMs: number): PromptLocation | null {
   if (!existsSync(transcriptPath)) return null
   const wanted = prompt.trim()

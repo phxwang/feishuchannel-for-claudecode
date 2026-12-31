@@ -84,6 +84,7 @@ async function slowTurn(ms: number, text: string) {
   await sleep(ms)
   say(`STEP 2: ${text}`)
   stop()
+  record({ type: 'system', subtype: 'turn_duration', durationMs: ms })
   process.stdout.write('\n❯ ')
 }
 

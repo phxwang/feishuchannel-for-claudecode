@@ -95,4 +95,38 @@ describe('unplanned router restart (real tmux, fake claude)', () => {
     await new Promise(r => setTimeout(r, 1_500))
     expect(h2.store.getTask(id)!.phase).toBe('UNKNOWN')
   })
+
+  test('while a chat message holds the session, the task waits instead of spinning, then recovers', async () => {
+    const sessions = new Map<string, string>()
+    const { h: h1 } = router(sessions)
+    const id = await start(h1, 'slow 500 delta')
+    await waitFor(() => streamed(h1, id).includes('STEP 2: delta'), 20_000)
+    h1.service.stop()
+    const { m: m2 } = fakeClaudeManager(root, sessions)
+    const chat = m2.sendAndAwaitReply(h1.workdir, 'slow 3000 chat')
+    const h2 = makeHarness({ dir: h1.dir, backends: [new SharedTmuxBackend({ kind: 'claude', manager: m2, spawnFor: c => ({ model: c.model }), available: async () => ({ ok: true }) })], config: CONFIG })
+    services.push(h2)
+    await h2.ready
+    await new Promise(r => setTimeout(r, 1_500))
+    expect(h2.store.getTask(id)!.phase).toBe('UNKNOWN')
+    expect(h2.store.readEvents(id, 0, 10_000, 1 << 26).filter(e => e.type === 'owner.reconciled').length).toBeLessThan(3)
+    await chat
+    await waitPhase(h2, id, 'QUIESCENT', 20_000)
+  })
+
+  test('a turn that finished before a reboot is completed although its stop signal file is lost', async () => {
+    const sessions = new Map<string, string>()
+    const { h: h1, m: m1 } = router(sessions)
+    const id = await start(h1, 'slow 1000 omega')
+    await waitFor(() => streamed(h1, id).includes('STEP 1: omega'), 20_000)
+    h1.service.stop()
+    await new Promise(r => setTimeout(r, 2_000))
+    const saved = sessions.get(h1.workdir)!
+    await m1.killSession(h1.workdir)
+    sessions.set(h1.workdir, saved)
+    rmSync(join(root, `${h1.workdir.split('/').pop()}.jsonl.stop`))
+    const { h: h2 } = router(sessions, h1.dir)
+    await waitPhase(h2, id, 'QUIESCENT', 20_000)
+    expect(await result(h2, id)).toMatchObject({ outcome: 'completed', finalText: 'STEP 1: omega\n\nSTEP 2: omega' })
+  })
 })

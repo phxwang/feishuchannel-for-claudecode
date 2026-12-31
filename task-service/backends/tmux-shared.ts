@@ -54,6 +54,8 @@ interface Run {
   anchor: ReplyAnchor | null
   /** The wait rejected: the input provably never reached the CLI. */
   notDelivered: boolean
+  /** The wait never resumed (session busy): keep the handoff record for the next try. */
+  resumeRejected: boolean
   /** Handed to the next router: this process must leave the handoff record alone from now on. */
   handedOff: boolean
   /** Continues a turn an earlier router started: text is re-read from the turn's start and emitted as `cumulative`. */
@@ -221,7 +223,7 @@ export class SharedTmuxBackend implements TaskBackend {
       run.done = true
       // A handoff record is only needed while the turn runs; a later planned restart writes a fresh one.
       // Never by a run already handed off: the next router still needs it, however this process's wait ends.
-      if (!run.handedOff) removeHandoff(ctx.runDir)
+      if (!run.handedOff && !run.resumeRejected) removeHandoff(ctx.runDir)
       run.wake?.()
     })
   }
@@ -258,6 +260,8 @@ export class SharedTmuxBackend implements TaskBackend {
     while (!signal.aborted) {
       const next = run.queue.shift()
       if (next) {
+        // Before the yield: the consumer stops iterating on 'lost'. A kept run would be re-observed at once, forever.
+        if (next.type === 'lost') this.runs.delete(ctx.executionAttemptId)
         yield next
         if (next.type === 'delivery' && next.status === 'not_sent') { this.runs.delete(ctx.executionAttemptId); return }
         if (next.type === 'turn.ended') return
@@ -385,6 +389,8 @@ export class SharedTmuxBackend implements TaskBackend {
     const run = this.runs.get(ctx.executionAttemptId)
     if (run) return run.done ? 'ended' : 'running'
     // Handed off by the previous router: observe() resumes from the handoff (and finds a turn that already ended).
+    // Another caller holds this session's wait: nothing can be resumed now, so let the timer retry.
+    if (this.o.manager.isBusy(ctx.workdir.canonicalPath)) return 'unreachable'
     const alive = await this.sessionAlive(ctx, h)
     const known = readHandoff(ctx.runDir) !== null || (await this.recoverable(ctx, alive)) !== null
     // Session gone with the turn on record: over, and observe() reads how it ended.
@@ -404,7 +410,7 @@ export class SharedTmuxBackend implements TaskBackend {
   private async recoverable(ctx: AttemptContext, alive: boolean): Promise<ReplyAnchor | 'no_transcript' | null> {
     if (!ctx.submission) return null
     const found = this.o.manager.rebuildAnchor(ctx.workdir.canonicalPath, ctx.submission.prompt, ctx.submission.startedAtMs)
-    return found === 'no_transcript' && alive ? null : found
+    return found === 'no_transcript' && (alive || ctx.submission.accepted) ? null : found
   }
 
   /** Follow such a turn again from its transcript (no input is sent). Null without proof. */
@@ -418,7 +424,7 @@ export class SharedTmuxBackend implements TaskBackend {
     if (found === 'no_transcript') {
       run.notDelivered = true
       run.done = true
-      run.queue.push({ type: 'delivery', status: 'not_sent', failure: notSent('startup_failed', 'the session ended before the input reached the CLI', true) })
+      run.queue.push({ type: 'delivery', status: 'not_sent', failure: notSent('startup_failed', 'the session ended before the input reached the CLI', true), afterRestart: true })
       return run
     }
     run.anchor = found
@@ -428,7 +434,7 @@ export class SharedTmuxBackend implements TaskBackend {
 
   private followResumed(ctx: AttemptContext, run: Run, anchor: ReplyAnchor): void {
     this.follow(ctx, run, opts => this.o.manager.resumeAwaitReply(run.workdir, run.prompt, anchor, opts),
-      err => ({ type: 'lost', detail: `could not resume the turn: ${errorText(err)}` }))
+      err => { run.resumeRejected = true; return { type: 'lost', detail: `could not resume the turn: ${errorText(err)}` } })
   }
 
   /**
@@ -474,7 +480,7 @@ export class SharedTmuxBackend implements TaskBackend {
 
 function newRun(workdir: string, prompt: string, goalInput: boolean): Run {
   return {
-    workdir, prompt, anchor: null, notDelivered: false, handedOff: false, resumed: false, text: '', queue: [], wake: null, done: false, delivered: false,
+    workdir, prompt, anchor: null, notDelivered: false, handedOff: false, resumeRejected: false, resumed: false, text: '', queue: [], wake: null, done: false, delivered: false,
     interrupted: false, stopError: null, stopCode: null, endReason: null, goalInput, goal: 'none', goalCleared: false,
     toolSeq: 0, dialogSeq: 0, openTools: [], pending: new Map(), finished: Promise.resolve(),
   }

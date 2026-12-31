@@ -45,7 +45,8 @@ export function applyBackendEvent(engine: Engine, taskId: string, rt: Runtime, e
       if (ev.status === 'accepted') { engine.markAccepted(taskId, rt.attemptId); return false }
       if (ev.status === 'not_sent') {
         engine.commitForAttempt(taskId, rt.attemptId, (t, a) => ({
-          task: { ...t, grant: t.grant ? { ...t.grant, state: 'valid' as const } : null }, attempts: [{ ...a, delivery: 'not_sent' as const }],
+          // A grant never survives a restart: what follows needs a fresh authorization.
+          task: ev.afterRestart ? t : { ...t, grant: t.grant ? { ...t.grant, state: 'valid' as const } : null }, attempts: [{ ...a, delivery: 'not_sent' as const }],
         }))
         engine.failNotSent(taskId, rt.attemptId, ev.failure)
         return true
