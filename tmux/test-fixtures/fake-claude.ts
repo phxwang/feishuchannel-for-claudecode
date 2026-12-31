@@ -19,6 +19,9 @@
  *   /goal fail <condition>
  *              a goal Claude gives up on: one turn, then a goal_status with
  *              met:false, failed:true
+ *   /goal pause <condition>
+ *              a goal Claude pauses after too many blocked stops: one unmet
+ *              turn, then an informational "Goal paused" notice; still armed
  *   /goal vanish <condition>
  *              a goal that ends after one turn without recording a verdict
  *   /goal clear  clears an active goal (goal_status met+sentinel, like Claude);
@@ -26,6 +29,12 @@
  *   slow <ms> <text>
  *              a turn that streams "STEP 1: <text>", then after <ms> ms
  *              "STEP 2: <text>" and Stops
+ *   think <ms> <text>
+ *              a turn that writes nothing for <ms> ms, showing only the busy
+ *              footer ("esc to interrupt"), then "THOUGHT: <text>" and Stop
+ *   tool <ms> <text>
+ *              a turn that runs one tool for <ms> ms (tool_use, then its
+ *              tool_result), replies "DONE: <text>" and Stops
  *   ask <text>   a turn that shows a numbered permission menu at the bottom
  *              of the pane and waits: "1" + Enter → "ALLOWED: <text>",
  *              "2" + Enter → "DENIED: <text>", then Stop
@@ -55,7 +64,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const goalStatus = (fields: Record<string, unknown>) => record({ type: 'attachment', attachment: { type: 'goal_status', condition: 'c', ...fields } })
 let goalActive = false
 
-type GoalEnding = 'met' | 'hold' | 'fail' | 'vanish'
+type GoalEnding = 'met' | 'hold' | 'fail' | 'vanish' | 'pause'
 
 async function goalTurns(turns: number, ending: GoalEnding) {
   await sleep(3_500)
@@ -70,6 +79,7 @@ async function goalTurns(turns: number, ending: GoalEnding) {
     const failed = last && ending === 'fail'
     goalStatus(met ? { met: true, reason: 'done' } : failed ? { met: false, failed: true, reason: 'impossible' } : { met: false })
     if (met || failed) goalActive = false
+    if (last && ending === 'pause') record({ type: 'system', subtype: 'informational', content: 'Goal paused · goal checks kept finding it unmet this turn · send a message to continue' })
   }
 }
 
@@ -79,7 +89,7 @@ function startGoal(text: string) {
   record({ type: 'user', message: { role: 'user', content: `<local-command-stdout>Goal set: ${text.slice(6)}</local-command-stdout>` } })
   goalActive = true
   const turns = /^\/goal turns=(\d+)/.exec(text)
-  const ending = /^\/goal (fail|vanish) /.exec(text)?.[1] as GoalEnding | undefined
+  const ending = /^\/goal (fail|vanish|pause) /.exec(text)?.[1] as GoalEnding | undefined
   void goalTurns(turns ? Number(turns[1]) : 1, turns ? 'met' : ending ?? 'hold')
 }
 
@@ -97,6 +107,24 @@ async function slowTurn(ms: number, text: string) {
   say(`STEP 2: ${text}`)
   stop()
   record({ type: 'system', subtype: 'turn_duration', durationMs: ms })
+  process.stdout.write('\n❯ ')
+}
+
+async function thinkTurn(ms: number, text: string) {
+  process.stdout.write('\x1b[2J\x1b[H❯ \n  manual mode on · esc to interrupt · 2 agents')
+  await sleep(ms)
+  say(`THOUGHT: ${text}`)
+  stop()
+  process.stdout.write('\x1b[2J\x1b[H❯ ')
+}
+
+async function toolTurn(ms: number, text: string) {
+  record({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_fake', name: 'Bash', input: { command: text } }] } })
+  await sleep(ms)
+  record({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_fake', content: 'ok' }] } })
+  await sleep(ms)
+  say(`DONE: ${text}`)
+  stop()
   process.stdout.write('\n❯ ')
 }
 
@@ -173,6 +201,18 @@ process.stdin.on('data', (chunk: string) => {
     if (slow) {
       record({ type: 'user', message: { role: 'user', content: text } })
       void slowTurn(Number(slow[1]), slow[2])
+      continue
+    }
+    const think = /^think (\d+) (.+)$/.exec(text)
+    if (think) {
+      record({ type: 'user', message: { role: 'user', content: text } })
+      void thinkTurn(Number(think[1]), think[2])
+      continue
+    }
+    const tool = /^tool (\d+) (.+)$/.exec(text)
+    if (tool) {
+      record({ type: 'user', message: { role: 'user', content: text } })
+      void toolTurn(Number(tool[1]), tool[2])
       continue
     }
     if (text.startsWith('die ')) {

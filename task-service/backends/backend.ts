@@ -121,6 +121,8 @@ export type BackendEvent =
    */
   | { type: 'text'; streamId: string; text: string; mode: 'snapshot' | 'append' | 'cumulative' }
   | { type: 'tool'; toolCallId: string; name: string; status: 'started' | 'completed' | 'failed'; detail?: string }
+  /** The turn is waiting on work it left running in the background: silence is expected until `running: false`. */
+  | { type: 'background'; running: boolean }
   | { type: 'permission.requested'; backendRequestId: string; toolCallId: string | null; toolName: string; description: string }
   | { type: 'permission.cleared'; backendRequestId: string }
   | { type: 'interaction.required'; detail: string }

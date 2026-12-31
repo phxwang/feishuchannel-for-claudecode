@@ -15,7 +15,7 @@
 import { goalLeftActive, nextGoalState, type GoalState } from './goal'
 import { existsSync, readFileSync, statSync } from 'fs'
 import { randomUUID } from 'crypto'
-import { runTmux } from './tmux-exec'
+import { runTmux, sessionExists } from './tmux-exec'
 import {
   cursorMovesToReach, rightPressesToReach, stripAnsi,
   type Dialog, type DialogOption,
@@ -61,6 +61,12 @@ export interface SendAndAwaitReplyOptions extends SpawnOptions {
   onStuckPane?: StuckPaneHandler
   onTabSwitched?: TabSwitchedHandler
   onProgress?: ProgressHandler
+  /** Tool calls reported through onProgress (by ProgressEvent.id) whose result has been recorded. */
+  onToolsFinished?: (ids: string[]) => void
+  /** The pane shows a turn in progress. Repeats with every pane check, so silence in the transcript is not taken for idleness. */
+  onWorking?: () => void
+  /** The turn stopped with background work still running, so the CLI will continue by itself. Output that follows means it did. */
+  onBackgroundWait?: () => void
   onTextChunk?: TextChunkHandler
   /** 'absorb' CLIs only: called before delivery when this message is being folded into an in-flight turn; the call then resolves with that turn's result. */
   onAbsorbed?: () => void
@@ -250,7 +256,7 @@ export class TmuxCliManager {
   private tag(): string { return `tmux[${this.profile.kind}]` }
 
   private async hasSession(name: string): Promise<boolean> {
-    return (await runTmux(['has-session', '-t', name])).ok
+    return sessionExists(name)
   }
 
   /** `-e` keeps SGR escape codes for the stuck-pane screenshot; parsers strip them via stripAnsi(). */
@@ -440,6 +446,9 @@ export class TmuxCliManager {
       await this.paste(name, piece)
     }
     const enter = await runTmux(['send-keys', '-t', name, 'Enter'])
+    // No answer: the text is in the prompt and Enter may well have landed. Failing here would tell the
+    // caller nothing was sent, and it would send the same input elsewhere.
+    if (enter.timedOut) { this.dbg(`${this.tag()}: ${enter.stderr} while submitting to ${name}; treating the input as sent`); return }
     if (!enter.ok) throw new Error(`tmux send-keys (Enter) failed: ${enter.stderr || enter.stdout}`)
   }
 
@@ -454,6 +463,9 @@ export class TmuxCliManager {
     const load = await runTmux(['load-buffer', '-b', buffer, '-'], { stdin: text })
     if (!load.ok) throw new Error(`tmux load-buffer failed: ${load.stderr || load.stdout}`)
     const paste = await runTmux(['paste-buffer', '-b', buffer, '-d', '-t', name, '-p'])
+    // No answer: tmux runs commands in order, so the paste normally still lands, ahead of the Enter that follows.
+    // Failing here would leave it in the prompt while the caller sends the same input elsewhere.
+    if (paste.timedOut) { this.dbg(`${this.tag()}: ${paste.stderr} while pasting to ${name}; carrying on as if it landed`); return }
     if (!paste.ok) throw new Error(`tmux paste-buffer failed: ${paste.stderr || paste.stdout}`)
   }
 
@@ -688,6 +700,8 @@ export class TmuxCliManager {
       }
       const events = profile.parseProgress(lines)
       if (events.length) { try { owner.opts.onProgress?.(events) } catch (e) { this.dbg(`${this.tag()}: onProgress for ${workdir} threw: ${e}`) } }
+      const finished = profile.parseFinishedTools?.(lines) ?? []
+      if (finished.length) { try { owner.opts.onToolsFinished?.(finished) } catch (e) { this.dbg(`${this.tag()}: onToolsFinished for ${workdir} threw: ${e}`) } }
     }
 
     const resolveTranscript = (): string | null => {
@@ -726,7 +740,7 @@ export class TmuxCliManager {
           const before = goal
           goal = nextGoalState(goal, goalSignal)
           // The verdict lands after that turn's Stop already fired: leaving the
-          // goal (achieved, failed, cleared, Esc) ends the turn just like a stop.
+          // goal (achieved, failed, paused, cleared, Esc) ends the turn just like a stop.
           if (goalLeftActive(before, goal)) sawTurnEnd = true
         }
         if (profile.isUserTurnStart?.(line)) {
@@ -833,6 +847,9 @@ export class TmuxCliManager {
           for (const o of owners.splice(0, stoppedIdx)) o.resolve(o.collected.join('\n\n'))
           if (!textOwner || !owners.includes(textOwner)) textOwner = current()
         }
+        if (outcome.wait !== 'done') {
+          try { current()?.opts.onBackgroundWait?.() } catch (e) { this.dbg(`${this.tag()}: onBackgroundWait threw: ${e}`) }
+        }
         if (goal === 'active') {
           // A goal's Stop is one step of its loop: the CLI continues by itself
           // until the verdict. Capped like background work in case it never comes.
@@ -913,7 +930,9 @@ export class TmuxCliManager {
       if ((onDialog || onStuckPane) && isQuietDone(lastDialogCheckMs, Date.now(), this.dialogCheckMs)) {
         lastDialogCheckMs = Date.now()
         const rawPane = await this.capturePane(name)
-        const dialog = onDialog ? profile.parseDialog(stripAnsi(rawPane)) : null
+        const plainPane = stripAnsi(rawPane)
+        if (profile.isWorking?.(plainPane)) { try { owner.opts.onWorking?.() } catch (e) { this.dbg(`${this.tag()}: onWorking threw: ${e}`) } }
+        const dialog = onDialog ? profile.parseDialog(plainPane) : null
         if (dialog && onDialog) {
           const keepWaiting = await this.handleDialog(workdir, name, dialog, onDialog, owner.opts.onTabSwitched, sessionKilled)
           if (!keepWaiting) { ended(sessionKilled() ? 'session_killed' : 'dialog_ended'); return }

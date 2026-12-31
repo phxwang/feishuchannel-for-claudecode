@@ -10,6 +10,8 @@
  *   {"type":"attachment","attachment":{"type":"goal_status","met":true,"sentinel":true,...}}   `/goal clear` (NOT achieved)
  *   {"type":"system","subtype":"local_command","content":"<local-command-stdout>No goal set</local-command-stdout>"}
  *                                                                                              `/goal clear` with no goal armed: it ended without a record we recognized
+ *   {"type":"system","subtype":"informational","content":"Goal paused · …"}
+ *                                                                                              too many blocked stops in one turn (seen on 2.1.358): the CLI waits for a message, goal still armed
  *   {"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}  Esc
  *
  * The prefix match also covers `[Request interrupted by user for tool use]`
@@ -23,6 +25,7 @@
 import type { GoalSignal } from '../goal'
 
 const INTERRUPTED_PREFIX = '[Request interrupted by user'
+const PAUSED_PREFIX = 'Goal paused'
 const NO_GOAL_OUTPUT = '<local-command-stdout>No goal set</local-command-stdout>'
 
 function parse(line: string): Record<string, unknown> | null {
@@ -49,6 +52,10 @@ function isNoGoalRecord(record: Record<string, unknown>): boolean {
   return record.type === 'user' && (record.message as { content?: unknown } | undefined)?.content === NO_GOAL_OUTPUT
 }
 
+function isPausedRecord(record: Record<string, unknown>): boolean {
+  return record.type === 'system' && record.subtype === 'informational' && typeof record.content === 'string' && record.content.startsWith(PAUSED_PREFIX)
+}
+
 function isInterruptRecord(record: Record<string, unknown>): boolean {
   if (record.type !== 'user') return false
   const content = (record.message as { content?: unknown } | undefined)?.content
@@ -63,13 +70,15 @@ export function parseClaudeGoalSignal(line: string): GoalSignal | null {
   const maybeStatus = line.includes('"goal_status"')
   const maybeInterrupt = line.includes(INTERRUPTED_PREFIX)
   const maybeNoGoal = line.includes(NO_GOAL_OUTPUT)
-  if (!maybeStatus && !maybeInterrupt && !maybeNoGoal) return null
+  const maybePaused = line.includes(PAUSED_PREFIX)
+  if (!maybeStatus && !maybeInterrupt && !maybeNoGoal && !maybePaused) return null
   const record = parse(line)
   if (!record) return null
   if (maybeStatus) {
     const s = goalStatusSignal(record)
     if (s) return s
   }
+  if (maybePaused && isPausedRecord(record)) return 'paused'
   if (maybeNoGoal && isNoGoalRecord(record)) return 'cleared'
   return maybeInterrupt && isInterruptRecord(record) ? 'interrupted' : null
 }

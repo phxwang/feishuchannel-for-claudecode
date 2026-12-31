@@ -68,6 +68,56 @@ describe('SharedTmuxBackend (stub manager)', () => {
     expect(end.protocol.stopReason).toContain('background_idle')
   })
 
+  test('a tool completes when the CLI records its result, not only when the turn ends', async () => {
+    const { manager } = stubManager(async opts => {
+      opts.onProgress?.([{ tool: 'Bash', summary: 'a', id: 'toolu_a' }, { tool: 'Read', summary: 'b', id: 'toolu_b' }])
+      opts.onToolsFinished?.(['toolu_b', 'toolu_unknown'])
+      opts.onTextChunk?.('still on a')
+      opts.onWaitEnded?.('stop')
+      return 'still on a'
+    })
+    const b = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
+    const c = ctx({ executionAttemptId: 'xatt_tools' })
+    await b.submit(c, (await b.open(c) as any).handle, { inputKind: 'text', prompt: 'hi' })
+    const seen = (await collect(b, c)).flatMap(e => e.type === 'tool' ? [`${e.toolCallId} ${e.status}`] : e.type === 'text' ? ['text'] : [])
+    expect(seen).toEqual(['t1 started', 't2 started', 't2 completed', 'text', 't1 completed'])
+  })
+
+  test('a visibly working CLI counts as activity', async () => {
+    const { manager } = stubManager(async opts => { opts.onWorking?.(); opts.onWaitEnded?.('stop'); return '' })
+    const b = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
+    const c = ctx({ executionAttemptId: 'xatt_working' })
+    await b.submit(c, (await b.open(c) as any).handle, { inputKind: 'text', prompt: 'hi' })
+    expect((await collect(b, c)).map(e => e.type)).toContain('activity')
+  })
+
+  test('background work is flagged after a stop and unflagged by the next real output', async () => {
+    const { manager } = stubManager(async opts => {
+      opts.onTextChunk?.('started it')
+      opts.onBackgroundWait?.()
+      opts.onBackgroundWait?.()
+      opts.onTextChunk?.('it finished')
+      opts.onWaitEnded?.('stop')
+      return 'x'
+    })
+    const b = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
+    const c = ctx({ executionAttemptId: 'xatt_bg' })
+    await b.submit(c, (await b.open(c) as any).handle, { inputKind: 'text', prompt: 'hi' })
+    const seen = (await collect(b, c)).flatMap(e => e.type === 'background' ? [e.running] : e.type === 'text' ? [e.text] : [])
+    expect(seen).toEqual(['started it', true, false, 'it finished'])
+  })
+
+  test('releasing a paused goal clears it: it is still armed', async () => {
+    const { manager, lines } = stubManager(async opts => { opts.onWaitEnded?.('stop', { goal: 'paused' }); return '' }, false, true)
+    const b = new SharedTmuxBackend({ kind: 'claude', manager, spawnFor: () => ({}), available: ok })
+    const c = ctx({ executionAttemptId: 'xatt_goal_paused' })
+    const h = (await b.open(c) as any).handle
+    await b.submit(c, h, { inputKind: 'native_goal', prompt: '/goal x' })
+    await collect(b, c)
+    expect((await b.release(c, h, 100)).released).toBe(true)
+    expect(lines).toEqual(['/goal clear'])
+  })
+
   describe('native /goal', () => {
     const goalRun = async (end: { reason: WaitEndReason; goal: GoalState }, goals = true) => {
       const { manager } = stubManager(async opts => { opts.onTextChunk?.('Goal set: x'); opts.onWaitEnded?.(end.reason, { goal: end.goal }); return 'Goal set: x' }, false, goals)
@@ -92,7 +142,7 @@ describe('SharedTmuxBackend (stub manager)', () => {
     })
 
     test('a turn that ended without the goal achieved (failed, cleared, interrupted, never set) is a failure', async () => {
-      for (const goal of ['failed', 'cleared', 'interrupted', 'none'] as const) {
+      for (const goal of ['failed', 'paused', 'cleared', 'interrupted', 'none'] as const) {
         const r = await goalRun({ reason: 'stop', goal })
         expect(r.end.outcome).toBe('failed')
         expect(r.end.protocol.backendFinished).toBe(false)

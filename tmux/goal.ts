@@ -10,15 +10,15 @@
  *   - provenance: only goal records seen after this message was sent count
  *     (a stale verdict from an earlier goal or scrollback never does);
  *   - only a goal SET in this wait is followed; its later verdicts
- *     (unmet, achieved, failed, cleared, interrupted) count, nothing else does;
- *   - the CLI giving up (failed), `/goal clear` and an Esc interrupt end the wait but are not achievement.
+ *     (unmet, achieved, failed, paused, cleared, interrupted) count, nothing else does;
+ *   - the CLI giving up (failed) or pausing the goal until someone writes (paused), `/goal clear` and an Esc interrupt end the wait but are not achievement.
  */
 
 /** One goal-relevant transcript record, as classified by a profile. */
-export type GoalSignal = 'set' | 'unmet' | 'achieved' | 'failed' | 'cleared' | 'interrupted'
+export type GoalSignal = 'set' | 'unmet' | 'achieved' | 'failed' | 'paused' | 'cleared' | 'interrupted'
 
 /** The goal state of one reply wait. 'none' = this message is not (or no longer) driving a goal. */
-export type GoalState = 'none' | 'active' | 'achieved' | 'failed' | 'cleared' | 'interrupted'
+export type GoalState = 'none' | 'active' | 'achieved' | 'failed' | 'paused' | 'cleared' | 'interrupted'
 
 export function nextGoalState(state: GoalState, signal: GoalSignal): GoalState {
   if (signal === 'set') return 'active'
@@ -28,7 +28,7 @@ export function nextGoalState(state: GoalState, signal: GoalSignal): GoalState {
   return signal === 'unmet' ? 'active' : signal
 }
 
-/** The goal stopped driving turns (achieved, failed, cleared or interrupted). */
+/** The goal stopped driving turns (achieved, failed, paused, cleared or interrupted). */
 export function goalLeftActive(before: GoalState, after: GoalState): boolean {
   return before === 'active' && after !== 'active'
 }

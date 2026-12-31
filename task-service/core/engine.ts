@@ -366,6 +366,7 @@ export class Engine implements TimerHost {
       turnId: turn.turnId,
       abort: new AbortController(),
       ...restoreTurnState(this.deps.store, task.taskId, turn.turnId),
+      backgroundWork: false,
       lastActivityCommitMs: 0,
       caps: null,
       replayUntilMs: reattached ? this.deps.clock.now() + REPLAY_GRACE_MS : 0,
