@@ -19,6 +19,13 @@ describe('parseClaudeGoalSignal (records seen live on Claude Code 2.1.330)', () 
     expect(parseClaudeGoalSignal(status({ met: false, failed: false }))).toBe('unmet')
   })
 
+  test('the "Goal paused" notice (seen live on 2.1.358) means Claude stopped working on a goal that is still armed', () => {
+    const content = 'Goal paused · goal checks kept finding it unmet this turn · send a message to continue'
+    expect(parseClaudeGoalSignal(JSON.stringify({ type: 'system', subtype: 'informational', content }))).toBe('paused')
+    expect(parseClaudeGoalSignal(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: content }] } }))).toBeNull()
+    expect(parseClaudeGoalSignal(JSON.stringify({ type: 'system', subtype: 'informational', content: `about "${content}"` }))).toBeNull()
+  })
+
   test('"No goal set", the answer to `/goal clear` with nothing armed, means the goal is gone', () => {
     const stdout = '<local-command-stdout>No goal set</local-command-stdout>'
     expect(parseClaudeGoalSignal(JSON.stringify({ type: 'system', subtype: 'local_command', content: stdout }))).toBe('cleared')
@@ -69,6 +76,12 @@ describe('nextGoalState', () => {
     expect(run(['set', 'unmet', 'failed'])).toBe('failed')
     expect(run(['failed'])).toBe('none')
     expect(goalLeftActive('active', 'failed')).toBe(true)
+  })
+
+  test('a pause ends an active goal without achieving it', () => {
+    expect(run(['set', 'unmet', 'paused'])).toBe('paused')
+    expect(run(['paused'])).toBe('none')
+    expect(goalLeftActive('active', 'paused')).toBe(true)
   })
 
   test('goalLeftActive only fires on leaving an active goal', () => {

@@ -25,7 +25,9 @@ export function deadlines(engine: Engine, task: TaskRecord, now: number): { at: 
   if (RUN_PHASES.has(task.phase) && b.runDeadlineAtMs !== null) out.push({ at: Math.max(b.runDeadlineAtMs, engine.runtimes.get(task.taskId)?.replayUntilMs ?? 0), kind: 'run' })
   if (task.phase === 'ACTIVE' && b.lastActivityAtMs !== null) {
     const rt = engine.runtimes.get(task.taskId)
-    if (!rt || rt.activeTools.size === 0) out.push({ at: b.lastActivityAtMs + task.policy.idleTimeoutSeconds * 1000, kind: 'idle' })
+    const working = rt !== undefined && (rt.activeTools.size > 0 || rt.backgroundWork)
+    // A re-attached turn is re-read first: that shows whether something is still running.
+    if (!working) out.push({ at: Math.max(b.lastActivityAtMs + task.policy.idleTimeoutSeconds * 1000, rt?.replayUntilMs ?? 0), kind: 'idle' })
   }
   if (task.phase === 'WAITING_PERMISSION') {
     const pending = task.permissions.filter(p => p.state === 'pending' || p.state === 'decided' || p.state === 'unresolved_unknown')

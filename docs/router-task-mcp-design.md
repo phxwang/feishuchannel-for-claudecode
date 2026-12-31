@@ -657,7 +657,8 @@ Repository interfaces wrap SQLite so the controller can be unit-tested against a
 
 - `runTimeoutSeconds` is an **aggregate** deadline. It starts at the first durable start intent, spans every attempt, retry wait and authorization wait, and is never reset by a switch.
 - `maxRecoverySeconds` is a cumulative budget across FALLBACK_PENDING, WAITING_AUTHORIZATION and WAITING_RETRY.
-- `idleTimeoutSeconds` is measured on meaningful activity only: new text, tool state change, or a permission event. It is paused while WAITING_PERMISSION.
+- `idleTimeoutSeconds` is measured on meaningful activity only: new text, tool state change, or a permission event. It is paused while WAITING_PERMISSION, while a tool call is running, and while a stopped turn waits on background work it started.
+  - Claude tmux tasks read each tool's end from its `tool_result` record, and count the pane's busy footer (`esc to interrupt`) as activity, since long thinking records nothing. Antigravity and Codex tmux tasks report tool starts only, so once a tool has run, only the run timeout bounds them.
   - For OpenCode tasks, the task controller owns this timer, and the adapter's own `taskTimeoutSeconds` and `taskHardCapSeconds` watchdog is disabled for task-driven observation (§11.2). This avoids two competing time limits.
 - `permissionTimeoutSeconds` and `quiescentTimeoutSeconds` are per spec.
 - While the router is alive, budgets are measured with `performance.now()`. The service persists both the wall-clock deadline and the remaining milliseconds at every transition and every 30 s. On restart it uses `min(wallDeadline − now, lastRemaining)`. If the clock is found to have moved backwards (`now < lastPersistedAt`), the task is sealed and reconciled. It is never given extra time.
@@ -790,6 +791,7 @@ Owner decisions (2026-11-22):
   - `met:false, sentinel:true` is goal set.
   - `met:false` is the verdict after a turn: unmet, and the CLI continues by itself.
   - `met:false, failed:true` means Claude Code gave up on the goal (seen on 2.1.358). The goal is over and **not** achieved.
+  - A `system/informational` record starting `Goal paused` means Claude Code stopped after too many blocked stops in one turn and waits for a message (seen on 2.1.358). The wait ends, **not** achieved; the goal stays armed until release clears it.
   - `met:true` is achieved.
   - `met:true, sentinel:true` is `/goal clear`, which is **not** achieved. With no goal armed it only prints `No goal set`, which also ends a wait still following a goal.
   - `[Request interrupted by user]` is Esc. Esc leaves the goal armed.
@@ -801,7 +803,7 @@ Owner decisions (2026-11-22):
   - `Goal set:` is not taken for a finished local command.
   - The end reason carries the goal state (`onWaitEnded(reason, { goal })`).
 
-  The task is `completed` only for a real stop with goal `achieved`. A failed, cleared, interrupted or never-set goal is `failed`. Cancel presses Esc and then types `/goal clear` while the task's wait still owns the session. Releasing a goal run that ended any other way without the goal achieved, failed or cleared (timeout, dropped dialog, denied tool, Esc) also presses Esc and then `/goal clear`, unless another caller is already using the session. Either way a shared session is not left with an armed goal. Only a goal **set** in the wait is followed, so a goal left armed earlier never turns an ordinary message into a goal wait. Chat gets the same following of a `/goal` to its verdict.
+  The task is `completed` only for a real stop with goal `achieved`. A failed, paused, cleared, interrupted or never-set goal is `failed`. Cancel presses Esc and then types `/goal clear` while the task's wait still owns the session. Releasing a goal run that ended any other way without the goal achieved, failed or cleared (timeout, dropped dialog, denied tool, Esc) also presses Esc and then `/goal clear`, unless another caller is already using the session. Either way a shared session is not left with an armed goal. Only a goal **set** in the wait is followed, so a goal left armed earlier never turns an ordinary message into a goal wait. Chat gets the same following of a `/goal` to its verdict.
 - **Mapped workdirs** are the access.json group workdirs, `defaultWorkdir`, and the agents.yaml project workdirs, compared by canonical path and read fresh each time. Their sessions are long-lived and shared with chat. Tasks never tear them down.
 - **Temporary workdirs** are every other workdir, such as a `/tmp` dir allowed by the dynamic roots. Their agents exist only for the tasks using them. Concurrent and later tasks on the same workdir reuse the session while it is alive. When the **last** open task on the workdir reaches CLOSED (not after each attempt, so a fallback candidate can still reuse it), `startTaskService({ onWorkdirReleased })` notifies the router. `task-service/workdir-teardown.ts` then kills each CLI's tmux session for that workdir and forgets its conversation id, skipping any session that is busy again. For OpenCode it only releases the router's `task:workdir:<dir>` binding. The OpenCode session itself is kept (owner: "just release session").
 - Tasks left UNKNOWN are not CLOSED, so their sessions stay until the operator resolves them. Sessions orphaned by a crash are reaped by the router's existing idle sweep.

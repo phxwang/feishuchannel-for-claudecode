@@ -13,7 +13,12 @@ import type { Dialog, DialogOption } from './dialog'
 
 export type TmuxCliKind = 'claude' | 'agy' | 'codex'
 
-export interface ProgressEvent { tool: string; summary: string }
+export interface ProgressEvent {
+  tool: string
+  summary: string
+  /** The CLI's own id for the call, when it records one (see TmuxCliProfile.parseFinishedTools). */
+  id?: string
+}
 
 /** Spawn-time knobs. Unset = the CLI's own default. */
 export interface SpawnOptions {
@@ -158,6 +163,10 @@ export interface TmuxCliProfile {
   parseGoalSignal?(line: string): GoalSignal | null
   parseText(lines: string[]): string[]
   parseProgress(lines: string[]): ProgressEvent[]
+  /** True if the pane shows a turn in progress, even when nothing is being recorded (long thinking, a large tool input). */
+  isWorking?(plainPane: string): boolean
+  /** Ids (ProgressEvent.id) of the tool calls whose result these lines record. Omit for CLIs that don't record one. */
+  parseFinishedTools?(lines: string[]): string[]
   parseDialog(plainPane: string): Dialog | null
   /** tmux `send-keys` argument lists (each sent in order) that pick `option` from a 'numbered' dialog. */
   optionKeys(option: DialogOption): string[][]

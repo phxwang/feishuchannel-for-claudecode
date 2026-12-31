@@ -200,11 +200,30 @@ export function parseProgressLines(lines: string[]): ProgressEvent[] {
     if (!Array.isArray(content)) continue
     for (const block of content) {
       if (block && typeof block === 'object' && (block as any).type === 'tool_use' && typeof (block as any).name === 'string') {
-        out.push({ tool: (block as any).name, summary: summarizeToolInput((block as any).input) })
+        const id = (block as any).id
+        out.push({ tool: (block as any).name, summary: summarizeToolInput((block as any).input), ...(typeof id === 'string' ? { id } : {}) })
       }
     }
   }
   return out
+}
+
+/** Claude Code's footer (the last line) offers "esc to interrupt" only while a turn is running. */
+export function isClaudeWorking(plainPane: string): boolean {
+  return plainPane.trimEnd().split('\n').at(-1)!.includes('esc to interrupt')
+}
+
+/** Ids of the tool calls whose `tool_result` these lines record. */
+export function parseFinishedToolLines(lines: string[]): string[] {
+  return lines.flatMap(line => {
+    if (!line.includes('"tool_result"')) return []
+    let parsed: TranscriptLine
+    try { parsed = JSON.parse(line) } catch { return [] }
+    const content = parsed.message?.content
+    if (parsed.type !== 'user' || !Array.isArray(content)) return []
+    return content.flatMap((b: { type?: string; tool_use_id?: unknown } | null) =>
+      b?.type === 'tool_result' && typeof b.tool_use_id === 'string' ? [b.tool_use_id] : [])
+  })
 }
 
 /** Where the per-session Stop hook (see buildSettingsOverride) touches a file when a turn ends. */
@@ -328,6 +347,8 @@ export const claudeProfile: TmuxCliProfile = {
   parseGoalSignal: parseClaudeGoalSignal,
   parseText: parseAssistantTextLines,
   parseProgress: parseProgressLines,
+  isWorking: isClaudeWorking,
+  parseFinishedTools: parseFinishedToolLines,
   parseDialog: (plainPane: string) => parseDialogOptions(plainPane) ?? parseTabBar(plainPane),
   /** Type the digit, then Enter — Claude's menus need the confirmation keypress. */
   optionKeys: (option: DialogOption) => [['-l', option.number], ['Enter']],

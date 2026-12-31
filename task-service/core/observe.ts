@@ -24,11 +24,13 @@ export interface Runtime {
   abort: AbortController
   streams: TextStreams
   activeTools: Set<string>
+  /** The turn is waiting on background work it started (see the 'background' event). Not persisted: a re-attached observer reports it again. */
+  backgroundWork: boolean
   /** `${toolCallId}:${status}` already recorded for this turn (dedupes replays after re-attach). */
   seenTools: Set<string>
   lastActivityCommitMs: number
   caps: BackendCapabilities | null
-  /** Re-attached turn: the run deadline does not fire before this (see REPLAY_GRACE_MS). 0 = none. */
+  /** Re-attached turn: the run and idle deadlines do not fire before this (see REPLAY_GRACE_MS). 0 = none. */
   replayUntilMs: number
 }
 
@@ -96,6 +98,12 @@ export function applyBackendEvent(engine: Engine, taskId: string, rt: Runtime, e
       }))
       return false
     }
+
+    case 'background':
+      rt.backgroundWork = ev.running
+      // The commit re-arms the deadline timer with the new state.
+      engine.commitForAttempt(taskId, rt.attemptId, t => ({ task: touch(t, now) }))
+      return false
 
     case 'permission.requested':
       onPermissionRequested(engine, taskId, rt, ev, now)

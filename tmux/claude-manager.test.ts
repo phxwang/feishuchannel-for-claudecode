@@ -8,7 +8,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { TmuxCliManager } from './manager'
 import { runTmux } from './tmux-exec'
-import { claudeProfile, isInterruptLine, isLocalCommandResultLine, parseAssistantTextLines } from './profiles/claude'
+import { claudeProfile, isClaudeWorking, isInterruptLine, isLocalCommandResultLine, parseAssistantTextLines } from './profiles/claude'
 import type { TmuxCliProfile } from './profile'
 
 const FAKE = join(import.meta.dir, 'test-fixtures', 'fake-claude.ts')
@@ -16,7 +16,7 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-mgr-')))
 const managers: { m: TmuxCliManager; workdir: string }[] = []
 
 /** The real Claude profile, with the binary and file locations pointed at the fake. */
-function setup(env: Record<string, string> = {}) {
+function setup(env: Record<string, string> = {}, afterStop: TmuxCliProfile['afterStop'] = () => ({ wait: 'done' })) {
   const workdir = realpathSync(mkdtempSync(join(root, 'w-')))
   const transcript = join(root, `${workdir.split('/').pop()}.jsonl`)
   const stopSignal = join(root, `${workdir.split('/').pop()}.stop`)
@@ -28,7 +28,7 @@ function setup(env: Record<string, string> = {}) {
     transcriptPath: () => transcript,
     findLatestTranscript: () => transcript,
     stopSignalPath: () => stopSignal,
-    afterStop: () => ({ wait: 'done' }),
+    afterStop,
   }
   const m = new TmuxCliManager(profile, { postStopQuietMs: 200, dialogCheckMs: 300, startupTimeoutMs: 8_000, replyTimeoutMs: 60_000 })
   managers.push({ m, workdir })
@@ -63,6 +63,14 @@ describe('parseAssistantTextLines unknown command', () => {
   test('surfaces the rejection text so the caller sees why no turn ran', () => {
     const line = JSON.stringify({ type: 'system', subtype: 'informational', level: 'warning', content: 'Unknown command: /think' })
     expect(parseAssistantTextLines([line])).toEqual(['Unknown command: /think'])
+  })
+})
+
+describe('isClaudeWorking', () => {
+  test('reads the footer only, not text that quotes it', () => {
+    expect(isClaudeWorking('✻ Marinating…\n────\n❯ \n────\n  ⏸ manual mode on · esc to interrupt · ← 2 agents\n\n')).toBe(true)
+    expect(isClaudeWorking('it says "esc to interrupt"\n────\n❯ \n────\n  ⏸ manual mode on · 1 shell · ← 2 agents\n')).toBe(false)
+    expect(isClaudeWorking('')).toBe(false)
   })
 })
 
@@ -161,6 +169,50 @@ describe('TmuxCliManager + Claude profile (fake claude in real tmux)', () => {
     expect(ends).toEqual([{ reason: 'stop', goal: 'failed' }])
     expect(m.isBusy(workdir)).toBe(false)
   }, 20_000)
+
+  test('a goal Claude pauses (too many blocked stops) ends the wait instead of hanging it', async () => {
+    const { m, workdir } = setup()
+    const ends: { reason: string; goal?: string }[] = []
+    const reply = await m.sendAndAwaitReply(workdir, '/goal pause x', { onWaitEnded: (reason, info) => { ends.push({ reason, goal: info?.goal }) } })
+    expect(reply).toBe('Goal set: pause x\n\nWORK 1')
+    expect(ends).toEqual([{ reason: 'stop', goal: 'paused' }])
+    expect(m.isBusy(workdir)).toBe(false)
+  }, 20_000)
+
+  test('a turn that writes nothing while the CLI shows itself busy is reported as working; an idle one is not', async () => {
+    const { m, workdir } = setup()
+    let working = 0
+    const opts = { onDialog: async () => 1, onWorking: () => { working++ } }
+    expect(await m.sendAndAwaitReply(workdir, 'think 3000 hard', opts)).toBe('THOUGHT: hard')
+    expect(working).toBeGreaterThan(2)
+    working = 0
+    await m.sendAndAwaitReply(workdir, 'slow 2000 quiet', opts)
+    expect(working).toBe(0)
+  }, 20_000)
+
+  test('a tool is reported when it starts and again, by the same id, when its result is recorded', async () => {
+    const { m, workdir } = setup()
+    const seen: string[] = []
+    await m.sendAndAwaitReply(workdir, 'tool 1000 build', {
+      onProgress: evs => { for (const e of evs) seen.push(`start ${e.id}`) },
+      onToolsFinished: ids => { for (const id of ids) seen.push(`end ${id}`) },
+      onTextChunk: t => { seen.push(t) },
+    })
+    expect(seen).toEqual(['start toolu_fake', 'end toolu_fake', 'DONE: build'])
+  }, 20_000)
+
+  test('a stop that leaves background work running is reported, for a goal turn too', async () => {
+    for (const text of ['hello', '/goal turns=2 x']) {
+      const waits = [{ wait: 'wait' as const }]
+      const { m, workdir } = setup({}, () => waits.shift() ?? { wait: 'done' })
+      let reported = 0
+      const done = m.sendAndAwaitReply(workdir, text, { onBackgroundWait: () => { reported++ } })
+      await new Promise(r => setTimeout(r, 7_000))
+      expect(reported).toBe(1)
+      if (text === 'hello') await m.killSession(workdir)
+      await done
+    }
+  }, 40_000)
 
   test('clearing a goal that already ended unnoticed ("No goal set") still ends the wait', async () => {
     const { m, workdir } = setup()

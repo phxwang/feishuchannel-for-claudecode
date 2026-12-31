@@ -131,7 +131,7 @@ A transport or protocol problem (bad JSON-RPC, unknown tool, wrong header) is an
 ### 3.6 Completion
 A task's turn is `completed` only when:
 - **text input:** the agent **and all its background subtasks** have stopped;
-- **`native_goal` input:** the agent's `/goal` reported the goal **achieved**. A cleared, interrupted or never-set goal counts as `failed`.
+- **`native_goal` input:** the agent's `/goal` reported the goal **achieved**. A failed, paused, cleared, interrupted or never-set goal counts as `failed`.
 
 A Claude turn that ends on an API error (account verification, rejected credentials, rate limit, server error …) is `failed`, never `completed`, even though the error text is the turn's final text.
 

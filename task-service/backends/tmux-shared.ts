@@ -12,7 +12,7 @@
 import { DIALOG_ESCAPE_CHOICE, type ReplyAnchor, type SendAndAwaitReplyOptions, type TmuxCliManager, type WaitEndReason } from '../../tmux/manager'
 import type { GoalState } from '../../tmux/goal'
 import { stripAnsi, type Dialog } from '../../tmux/dialog'
-import { runTmux } from '../../tmux/tmux-exec'
+import { runTmux, sessionExists } from '../../tmux/tmux-exec'
 import type { SpawnOptions } from '../../tmux/profile'
 import type { Candidate } from '../schema/primitives'
 import {
@@ -79,7 +79,10 @@ interface Run {
   toolSeq: number
   /** Separate from toolSeq so tool ids re-read from the transcript after a restart match the originals. */
   dialogSeq: number
-  openTools: string[]
+  /** Tools not yet reported as completed; `cliId` is the CLI's own id, when it has one. */
+  openTools: { id: string; cliId?: string }[]
+  /** Last 'background' event sent: the turn stopped but work it started is still running. */
+  background: boolean
   pending: Map<string, PendingDialog>
   finished: Promise<void>
 }
@@ -191,11 +194,14 @@ export class SharedTmuxBackend implements TaskBackend {
     const workdir = run.workdir
     const push = (e: BackendEvent) => { run.queue.push(e); run.wake?.() }
     const delivered = () => { if (!run.delivered) { run.delivered = true; push({ type: 'delivery', status: 'accepted' }) } }
+    const background = (running: boolean) => { if (run.background !== running) { run.background = running; push({ type: 'background', running }) } }
+    const completed = (tools: Run['openTools']) => { for (const t of tools) push({ type: 'tool', toolCallId: t.id, name: 'tool', status: 'completed' }) }
     run.finished = wait({
       ...this.o.spawnFor(ctx.candidate, workdir),
       onAnchor: anchor => { run.anchor = anchor },
       onTextChunk: text => {
         delivered()
+        background(false)
         run.text += text
         if (!run.resumed) { push({ type: 'text', streamId: 'reply', text, mode: 'append' }); return }
         // Re-read from the turn's start: the full text so far, one queued event at a time (keeps it linear).
@@ -205,19 +211,29 @@ export class SharedTmuxBackend implements TaskBackend {
       },
       onProgress: events => {
         delivered()
+        background(false)
         for (const ev of events) {
           const id = `t${++run.toolSeq}`
-          run.openTools.push(id)
+          run.openTools.push({ id, cliId: ev.id })
           push({ type: 'tool', toolCallId: id, name: ev.tool, status: 'started', detail: ev.summary })
         }
       },
+      onToolsFinished: ids => {
+        const isFinished = (t: Run['openTools'][number]) => t.cliId !== undefined && ids.includes(t.cliId)
+        const finished = run.openTools.filter(isFinished)
+        run.openTools = run.openTools.filter(t => !isFinished(t))
+        completed(finished)
+      },
+      onWorking: () => push({ type: 'activity', label: 'working' }),
+      onBackgroundWait: () => background(true),
       onDialog: dialog => { delivered(); return this.onDialog(ctx, run, dialog, push) },
       onAbsorbed: () => { delivered(); push({ type: 'diagnostic', detail: 'input was folded into a turn already in flight on this session' }) },
       onStopError: (error, code) => { run.stopError = error; run.stopCode = code ?? null; this.o.onStopError?.(workdir, error) },
       onWaitEnded: (reason, info) => { run.endReason = reason; run.goal = info?.goal ?? 'none' },
     }).then(reply => {
       delivered()
-      for (const id of run.openTools.splice(0)) push({ type: 'tool', toolCallId: id, name: 'tool', status: 'completed' })
+      completed(run.openTools)
+      run.openTools = []
       push(turnEnded(run, reply))
     }, err => { push(onReject(err)) }).finally(() => {
       run.done = true
@@ -365,7 +381,7 @@ export class SharedTmuxBackend implements TaskBackend {
    */
   private async releaseOrphan(ctx: AttemptContext, h: BackendHandle, graceMs: number): Promise<ReleaseResult> {
     const name = h.backendSessionId ?? this.o.manager.profile.sessionName(ctx.workdir.canonicalPath)
-    const alive = async () => (await runTmux(['has-session', '-t', name])).ok
+    const alive = () => sessionExists(name)
     const ready = async () => {
       const pane = await runTmux(['capture-pane', '-p', '-t', name])
       return pane.ok && this.o.manager.profile.isReady(stripAnsi(pane.stdout))
@@ -399,7 +415,7 @@ export class SharedTmuxBackend implements TaskBackend {
 
   private async sessionAlive(ctx: AttemptContext, h?: BackendHandle): Promise<boolean> {
     const name = h?.backendSessionId ?? this.o.manager.profile.sessionName(ctx.workdir.canonicalPath)
-    return (await runTmux(['has-session', '-t', name])).ok
+    return sessionExists(name)
   }
 
   /**
@@ -482,7 +498,7 @@ function newRun(workdir: string, prompt: string, goalInput: boolean): Run {
   return {
     workdir, prompt, anchor: null, notDelivered: false, handedOff: false, resumeRejected: false, resumed: false, text: '', queue: [], wake: null, done: false, delivered: false,
     interrupted: false, stopError: null, stopCode: null, endReason: null, goalInput, goal: 'none', goalCleared: false,
-    toolSeq: 0, dialogSeq: 0, openTools: [], pending: new Map(), finished: Promise.resolve(),
+    toolSeq: 0, dialogSeq: 0, openTools: [], background: false, pending: new Map(), finished: Promise.resolve(),
   }
 }
 
@@ -492,7 +508,7 @@ const DISARMED_GOALS: ReadonlySet<GoalState> = new Set(['achieved', 'failed', 'c
 /** The turn's end, from how the reply wait ended. */
 function turnEnded(run: Run, reply: string): BackendEvent {
   // Only a real end of turn is a completion; giving up (session killed by /restart, timeout, idle, dropped dialog) is not.
-  // A /goal task is complete only once its goal is achieved (failed, cleared, interrupted or never set is not).
+  // A /goal task is complete only once its goal is achieved (failed, paused, cleared, interrupted or never set is not).
   const turnStopped = run.endReason !== null && COMPLETED_REASONS.has(run.endReason)
   const goalMissed = run.goalInput && run.goal !== 'achieved'
   const finishedTurn = turnStopped && !goalMissed
