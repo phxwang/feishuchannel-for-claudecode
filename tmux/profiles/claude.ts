@@ -14,7 +14,7 @@ import { backgroundWaitAfterStop, pendingBackgroundTaskIds } from '../../backgro
 import { parseClaudeGoalSignal } from './claude-goal'
 import { findClaudePrompt, isClaudeTurnFinishedRecord } from './claude-recovery'
 import { claudeStartupBlocker } from './claude-startup'
-import { parseDialogOptions, parseRunningShellCount, parseTabBar, type DialogOption } from '../dialog'
+import { parseDialogOptions, parseRunningShellCount, parseSlider, parseTabBar, type DialogOption } from '../dialog'
 import { resolveBin, type ProgressEvent, type SpawnOptions, type SpawnPlan, type StopContext, type StopOutcome, type TmuxCliProfile } from '../profile'
 
 const CLAUDE_PROJECTS_DIR = join(homedir(), '.claude', 'projects')
@@ -349,7 +349,7 @@ export const claudeProfile: TmuxCliProfile = {
   parseProgress: parseProgressLines,
   isWorking: isClaudeWorking,
   parseFinishedTools: parseFinishedToolLines,
-  parseDialog: (plainPane: string) => parseDialogOptions(plainPane) ?? parseTabBar(plainPane),
+  parseDialog: (plainPane: string) => parseDialogOptions(plainPane) ?? parseSlider(plainPane) ?? parseTabBar(plainPane),
   /** Type the digit, then Enter — Claude's menus need the confirmation keypress. */
   optionKeys: (option: DialogOption) => [['-l', option.number], ['Enter']],
 }

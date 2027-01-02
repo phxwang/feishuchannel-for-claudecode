@@ -6,7 +6,8 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, realpathSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { TmuxCliManager } from './manager'
+import type { Dialog } from './dialog'
+import { DIALOG_ESCAPE_CHOICE, TmuxCliManager } from './manager'
 import { runTmux } from './tmux-exec'
 import { claudeProfile, isClaudeWorking, isInterruptLine, isLocalCommandResultLine, parseAssistantTextLines } from './profiles/claude'
 import type { TmuxCliProfile } from './profile'
@@ -130,6 +131,36 @@ describe('TmuxCliManager + Claude profile (fake claude in real tmux)', () => {
     expect(Date.now() - killedAt).toBeLessThan(5_000)
     expect(ends).toEqual(['session_killed'])
   }, 30_000)
+
+  test('/effort opens a slider: the chosen stop is reached in either direction and saved', async () => {
+    const { m, workdir } = setup()
+    const seen: (string | undefined)[] = []
+    const choose = (n: number) => ({ onDialog: async (d: Dialog) => { seen.push(d.currentNumber); return n } })
+    expect(await m.sendAndAwaitReply(workdir, '/effort', choose(5))).toBe('Set effort level to max')
+    expect(await m.sendAndAwaitReply(workdir, '/effort', choose(1))).toBe('Set effort level to low')
+    expect(await m.sendAndAwaitReply(workdir, '/effort', choose(DIALOG_ESCAPE_CHOICE))).toBe('Cancelled')
+    expect(seen).toEqual(['3', '5', '1'])
+    expect(m.isBusy(workdir)).toBe(false)
+  }, 40_000)
+
+  test('a slider that did not land on the chosen stop is offered again, never confirmed', async () => {
+    const { m, workdir } = setup({ FAKE_CLAUDE_DROP_ARROWS: '1' })
+    const seen: (string | undefined)[] = []
+    const onDialog = async (d: Dialog) => { seen.push(d.currentNumber); return 5 }
+    expect(await m.sendAndAwaitReply(workdir, '/effort', { onDialog })).toBe('Set effort level to max')
+    expect(seen).toEqual(['3', '4'])
+  }, 40_000)
+
+  test('a message sent while the slider is moving cannot confirm a stop on the way', async () => {
+    const { m, workdir } = setup()
+    let second: Promise<string> | undefined
+    const onDialog = async () => {
+      setTimeout(() => { second = m.sendAndAwaitReply(workdir, 'hello') }, 50)
+      return 5
+    }
+    expect(await m.sendAndAwaitReply(workdir, '/effort', { onDialog })).toContain('Set effort level to max')
+    await second
+  }, 40_000)
 
   test('an unknown slash command reports the rejection instead of hanging the wait', async () => {
     const { m, workdir } = setup()

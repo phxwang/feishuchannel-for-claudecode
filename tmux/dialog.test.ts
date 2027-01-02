@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { cursorMovesToReach, parseCursorList, parseDialogOptions } from './dialog'
+import { cursorMovesToReach, parseCursorList, parseDialogOptions, parseSlider } from './dialog'
+import { claudeProfile } from './profiles/claude'
 
 describe('parseCursorList', () => {
   const TRUST_PANE = `Accessing workspace:
@@ -50,5 +51,49 @@ describe('parseDialogOptions — default (Claude) behavior is unchanged', () => 
     const d = parseDialogOptions(pane, { cursorChars: '>❯', fallbackQuestion: 'x' })!
     expect(d.options.map(o => o.label)).toEqual(['Yes', 'No'])
     expect(d.question).toBe('Run this command?')
+  })
+})
+
+describe('parseSlider', () => {
+  const SAVE_FOOTER = '  ←/→ to adjust · s to use this session only · enter to save · esc to cancel'
+  /** Claude Code 2.1.358's `/effort` panel with the marker `offset` columns into the 42-column track. */
+  const effortPane = (offset: number, footer = SAVE_FOOTER, extra = '') => `❯ /model
+  ⎿  Set model to Fable 5.2
+
+❯ /effort
+
+${'─'.repeat(80)}
+  Effort
+
+         Faster                             Smarter
+         ${'─'.repeat(offset)}▲${'─'.repeat(41 - offset)}      Ultracode  off
+         low     medium     high     xhigh      max      tab to toggle
+${extra}
+
+${footer}
+
+`
+
+  test('reads the title, the stops and the current stop', () => {
+    const d = parseSlider(effortPane(20))!
+    expect(d.kind).toBe('slider')
+    expect(d.question).toBe('Effort')
+    expect(d.options).toEqual(['low', 'medium', 'high', 'xhigh', 'max'].map((label, i) => ({ number: String(i + 1), label })))
+    expect(d.currentNumber).toBe('3')
+  })
+
+  test('reads the marker at either end, including the different footer and warning shown at max', () => {
+    expect(parseSlider(effortPane(1))!.currentNumber).toBe('1')
+    const max = effortPane(40, '  ←/→ to adjust · enter to use this session only · esc to cancel', '     May use excessive tokens.')
+    expect(parseSlider(max)!.currentNumber).toBe('5')
+  })
+
+  test('the Claude profile offers it as a dialog', () => {
+    expect(claudeProfile.parseDialog(effortPane(20))?.kind).toBe('slider')
+  })
+
+  test('ignores a slider that is not the bottom of the pane, and a footer without a track', () => {
+    expect(parseSlider(`${effortPane(20)}\n❯ \n  ? for shortcuts`)).toBeNull()
+    expect(parseSlider(`some text\n${SAVE_FOOTER}`)).toBeNull()
   })
 })

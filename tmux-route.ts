@@ -129,7 +129,7 @@ export function handleTmuxDialogChoice(code: string, rawNumber: unknown): Record
  * Schema 2.0 card: one full-width button row per option plus a fixed
  * 🚪 Esc row (a best-effort terminal scrape always needs a safe way out).
  * The row marked 📍当前 is the focused tab ('tabs'), the cursor row
- * ('cursor'), or option 1 ('numbered').
+ * ('cursor'), the marked stop ('slider'), or option 1 ('numbered').
  */
 export function buildTmuxDialogCard(dialog: Dialog, code: string, title: string): string {
   const isCurrent = (n: string) => dialog.kind === 'numbered' ? n === '1' : n === dialog.currentNumber
