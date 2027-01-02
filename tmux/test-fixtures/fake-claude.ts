@@ -7,6 +7,9 @@
  * Prompt commands:
  *   /model     a local command: records "Kept model as X" (no assistant turn,
  *              no Stop hook), exactly like Claude Code
+ *   /effort    a local command that opens the effort slider (Left/Right move,
+ *              Enter saves, Escape cancels). FAKE_CLAUDE_DROP_ARROWS=N ignores
+ *              the first N arrow presses
  *   /goal turns=N <condition>
  *              a native goal: "Goal set" (a local-command record), then N
  *              self-continued turns. Each turn Stops, and its goal verdict
@@ -144,6 +147,33 @@ function interruptTurn() {
   process.stdout.write('\n  ⎿  Interrupted · What should Claude do instead?\n❯ ')
 }
 
+const EFFORTS = [['low', 1], ['medium', 10], ['high', 20], ['xhigh', 30], ['max', 40]] as const
+let effortIdx = 2
+let sliding = false
+let arrowsToDrop = Number(process.env.FAKE_CLAUDE_DROP_ARROWS ?? 0)
+
+function drawSlider() {
+  const [level, offset] = EFFORTS[effortIdx]
+  const footer = level === 'max' ? 'enter to use this session only' : 's to use this session only · enter to save'
+  process.stdout.write(`\x1b[2J\x1b[H❯ /effort\n\n${'─'.repeat(60)}\n  Effort\n\n  Faster                             Smarter\n  ${'─'.repeat(offset)}▲${'─'.repeat(41 - offset)}      Ultracode  off\n  low     medium     high     xhigh      max      tab to toggle\n\n  ←/→ to adjust · ${footer} · esc to cancel\n`)
+}
+
+function closeSlider(result: string) {
+  sliding = false
+  record({ type: 'user', message: { role: 'user', content: `<local-command-stdout>${result}</local-command-stdout>` } })
+  process.stdout.write('\x1b[2J\x1b[H❯ ')
+}
+
+function slideKeys(chunk: string) {
+  for (const [key] of chunk.matchAll(/\x1b[[O][CD]|\x1b|[\r\n]/g)) {
+    if (key === ESC) return closeSlider('Cancelled')
+    if (key === '\r' || key === '\n') return closeSlider(`Set effort level to ${EFFORTS[effortIdx][0]}`)
+    if (arrowsToDrop > 0) { arrowsToDrop--; continue }
+    effortIdx = Math.min(EFFORTS.length - 1, Math.max(0, effortIdx + (key.endsWith('C') ? 1 : -1)))
+    drawSlider()
+  }
+}
+
 const PASTE_START = '\x1b[200~'
 const PASTE_END = '\x1b[201~'
 const PASTE_COLLAPSE_CHARS = 800
@@ -174,6 +204,7 @@ if (process.stdin.isTTY) process.stdin.setRawMode(true)
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk: string) => {
   if (trusting) { if (/[\r\n]/.test(chunk)) process.exit(0); return }
+  if (sliding) { slideKeys(chunk); return }
   chunk = unwrapPastes(chunk)
   if (chunk.includes(ESC)) {
     interruptTurn()
@@ -225,6 +256,11 @@ process.stdin.on('data', (chunk: string) => {
       record({ type: 'user', message: { role: 'user', content: text } })
       asking = text.slice(4)
       process.stdout.write('\x1b[2J\x1b[HAllow Bash(ls)?\n❯ 1. Yes\n  2. No\n')
+      continue
+    }
+    if (text === '/effort') {
+      sliding = true
+      drawSlider()
       continue
     }
     if (text === '/goal clear') {

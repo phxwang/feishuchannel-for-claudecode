@@ -1003,6 +1003,11 @@ export class TmuxCliManager {
         await runTmux(['send-keys', '-t', name, 'Enter'])
         return true
       }
+      if (currentDialog.kind === 'slider') {
+        // Locked, so a message pasted meanwhile can't press Enter mid-move.
+        await this.withInputLock(name, () => this.chooseSliderStop(workdir, name, currentDialog, option))
+        return true
+      }
       // 'tabs': Right presses from the known current tab, then re-offer the
       // same card (re-detection of a freshly focused tab isn't reliable).
       const rightPresses = rightPressesToReach(currentDialog.currentNumber ?? '1', option.number, currentDialog.options.length)
@@ -1024,6 +1029,28 @@ export class TmuxCliManager {
         currentNumber: option.number,
       }
     }
+  }
+
+  /**
+   * Move a slider's marker to `option` and press Enter — only once the pane
+   * shows the marker there, since Enter may save the value as a default.
+   * Otherwise nothing is confirmed and the next dialog check offers the
+   * slider again from wherever it is.
+   */
+  private async chooseSliderStop(workdir: string, name: string, dialog: Dialog, option: DialogOption): Promise<void> {
+    const moves = cursorMovesToReach(dialog.currentNumber ?? '1', option.number)
+    if (moves !== 0) {
+      const before = await this.capturePane(name)
+      const key = moves > 0 ? 'Right' : 'Left'
+      for (let i = 0; i < Math.abs(moves); i++) await runTmux(['send-keys', '-t', name, key])
+      await this.captureStablePane(name, before)
+    }
+    const landed = this.profile.parseDialog(stripAnsi(await this.capturePane(name)))
+    if (landed?.kind !== 'slider' || landed.currentNumber !== option.number) {
+      this.dbg(`${this.tag()}: ${workdir} slider is not on "${option.label}" after ${moves} move(s) — not confirming`)
+      return
+    }
+    await runTmux(['send-keys', '-t', name, 'Enter'])
   }
 
   /**

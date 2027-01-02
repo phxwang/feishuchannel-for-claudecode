@@ -21,8 +21,11 @@ export interface Dialog {
    * (agy's `/model` picker) — option N is reached by Up/Down presses from
    * the cursor's row, then Enter. Unlike 'tabs', the starting row is read
    * from the pane, not assumed.
+   * 'slider': a horizontal track with a visible `▲` marker over named stops
+   * (Claude's `/effort`) — option N is reached by Left/Right presses from
+   * the marker's stop, then Enter.
    */
-  kind: 'numbered' | 'tabs' | 'cursor'
+  kind: 'numbered' | 'tabs' | 'cursor' | 'slider'
   question: string
   /**
    * `kind: 'numbered'`: the rest of the dialog box above the question — for
@@ -38,6 +41,7 @@ export interface Dialog {
    * of which tab is actually open; updated to whichever tab was last
    * switched to for every subsequent card in the same switching session.
    * `kind: 'cursor'`: the row the cursor is on, as read from the pane.
+   * `kind: 'slider'`: the stop the marker is on, as read from the pane.
    */
   currentNumber?: string
 }
@@ -314,7 +318,54 @@ export function parseCursorList(paneText: string, opts: { cursorChar?: string; f
   }
 }
 
-/** Arrow-key presses from row `from` to row `to` in a 'cursor' list: positive = Down, negative = Up. */
+/** `/effort`'s footer: "←/→ to adjust · … enter to save · esc to cancel" ("enter to use this session only" at max). */
+const SLIDER_FOOTER_RE = /←\/→ to adjust\b.*\benter to \w+.*\besc to \w+/i
+/** The track with its marker, e.g. `────▲─────`; other text may follow on the same line. */
+const SLIDER_TRACK_RE = /─*▲─*/
+const MIN_SLIDER_TRACK_CHARS = 5
+
+/**
+ * Detect a horizontal slider, e.g. Claude Code's `/effort`:
+ *   Faster                             Smarter
+ *   ────────────────────▲─────────────────────      Ultracode  off
+ *   low     medium     high     xhigh      max      tab to toggle
+ *   ←/→ to adjust · s to use this session only · enter to save · esc to cancel
+ *
+ * The footer must be the pane's last non-blank line, so reply text quoting a
+ * slider can't trigger it. Stops are the labels lying under the track itself;
+ * the current one is the label whose middle is nearest the marker.
+ */
+export function parseSlider(paneText: string, opts: { fallbackQuestion?: string } = {}): Dialog | null {
+  const lines = paneText.split('\n')
+  const footerIdx = lines.findLastIndex(l => l.trim() !== '')
+  if (footerIdx === -1 || !SLIDER_FOOTER_RE.test(lines[footerIdx])) return null
+  const trackIdx = lines.slice(0, footerIdx).findLastIndex(l => SLIDER_TRACK_RE.test(l))
+  if (trackIdx === -1) return null
+
+  const track = lines[trackIdx].match(SLIDER_TRACK_RE)!
+  const trackStart = track.index!
+  const trackEnd = trackStart + track[0].length
+  if (track[0].length < MIN_SLIDER_TRACK_CHARS) return null
+  const marker = trackStart + track[0].indexOf('▲')
+
+  const stops = [...lines[trackIdx + 1].matchAll(/\S+(?: \S+)*/g)]
+    .map(m => ({ label: m[0], middle: m.index + (m[0].length - 1) / 2 }))
+    .filter(s => s.middle >= trackStart && s.middle < trackEnd)
+  if (stops.length < 2) return null
+  const distances = stops.map(s => Math.abs(s.middle - marker))
+  const current = distances.indexOf(Math.min(...distances))
+
+  const ruleIdx = lines.slice(0, trackIdx).findLastIndex(l => SOLID_RULE_RE.test(l))
+  const title = ruleIdx === -1 ? undefined : lines.slice(ruleIdx + 1, trackIdx).find(l => l.trim() !== '')?.trim()
+  return {
+    kind: 'slider',
+    question: title || opts.fallbackQuestion || '请选择',
+    options: stops.map((s, i) => ({ number: String(i + 1), label: s.label })),
+    currentNumber: String(current + 1),
+  }
+}
+
+/** Arrow-key presses from `from` to `to` in a 'cursor' list (positive = Down, negative = Up) or a 'slider' (positive = Right, negative = Left). */
 export function cursorMovesToReach(from: string, to: string): number {
   return Number(to) - Number(from)
 }
